@@ -1,0 +1,4 @@
+include CODEX_WORKFLOW.md config.example.toml
+recursive-include assets *.png
+include install.py install.ps1 install.command
+recursive-include skills *.md
