@@ -1,6 +1,10 @@
 """Media processing and ASR; no summary model and no publishing side effects."""
 import base64
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from email.utils import parsedate_to_datetime
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,10 +16,30 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
 
 
 class SoundNotesError(Exception):
     pass
+
+
+API_WORKERS = 3
+MAX_RATE_LIMIT_WAIT = 30
+MIN_ASR_AUDIO_SECONDS = 2
+
+
+class ApiRateLimit(SoundNotesError):
+    def __init__(self, retry_after):
+        super().__init__("ASR API returned HTTP 429 (rate limit). Completed chunks are retained.")
+        self.delay = 2.0
+        if retry_after:
+            try:
+                if retry_after.isdecimal():
+                    self.delay = int(retry_after)
+                else:
+                    self.delay = max(0, parsedate_to_datetime(retry_after).timestamp() - time.time())
+            except (ValueError, OverflowError, OSError):
+                pass
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -40,8 +64,13 @@ def load_config(home):
         raise SoundNotesError("Run soundnotes init first, then edit config.toml.")
     with path.open("rb") as stream:
         config = tomllib.load(stream)
-    if config.get("mode") not in {"local", "api"}:
-        raise SoundNotesError("Configuration mode must be local or api.")
+    workflow = config.setdefault("workflow", {})
+    if "asr_prompt" not in workflow:
+        installed_skill = Path.home() / ".codex/skills/soundnotes-class-notes/SKILL.md"
+        bundled_skill = Path(__file__).with_name("ui") / "transcription-skill.md"
+        skill = installed_skill if installed_skill.is_file() else bundled_skill
+        workflow["asr_prompt"] = skill.read_text(encoding="utf-8") if skill.is_file() else ""
+    config["mode"] = "api"  # Older settings may still select the removed local backend.
     return config
 
 
@@ -55,24 +84,16 @@ def executable(value):
     raise SoundNotesError(f"Executable not found: {value}")
 
 
-def check_backend(config, mode):
-    if mode == "local":
-        local = config.get("local", {})
-        executable(local.get("python", sys.executable))
-        engine = local.get("engine", "torch")
-        if engine not in {"torch", "mlx"}:
-            raise SoundNotesError("Local engine must be torch or mlx.")
-        if engine == "mlx" and (sys.platform != "darwin" or os.uname().machine != "arm64"):
-            raise SoundNotesError("MLX requires an Apple Silicon Mac; use torch CPU or API here.")
-        if not Path(local.get("model_path", "")).expanduser().is_dir() or not local.get("model_path"):
-            raise SoundNotesError("Configure an existing, downloaded local model_path.")
-    else:
-        api = config.get("api", {})
-        url = urllib.parse.urlsplit(api.get("url", ""))
-        if url.scheme != "https" or not url.hostname or url.username or url.password:
-            raise SoundNotesError("API URL must be HTTPS without embedded credentials.")
-        if not os.environ.get(api.get("key_env", "DASHSCOPE_API_KEY")):
-            raise SoundNotesError("API key environment variable is missing; no paid request was sent.")
+def check_backend(config, mode, environment=None):
+    if mode != "api":
+        raise SoundNotesError("Only Qwen API transcription is supported.")
+    api = config.get("api", {})
+    url = urllib.parse.urlsplit(api.get("url", ""))
+    if url.scheme != "https" or not url.hostname or url.username or url.password:
+        raise SoundNotesError("API URL must be HTTPS without embedded credentials.")
+    environment = os.environ if environment is None else environment
+    if not environment.get(api.get("key_env", "DASHSCOPE_API_KEY")):
+        raise SoundNotesError("API key environment variable is missing; no paid request was sent.")
 
 
 def api_chunk(path, config, opener=None):
@@ -80,7 +101,21 @@ def api_chunk(path, config, opener=None):
     key = os.environ.get(api.get("key_env", "DASHSCOPE_API_KEY"))
     if not key:
         raise SoundNotesError("API key environment variable is missing.")
-    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    # FFmpeg may leave an extremely short final WAV at a segment boundary.
+    # Pad only the request payload so the recording and cached segments stay intact.
+    audio = path.read_bytes()
+    with wave.open(io.BytesIO(audio), "rb") as source:
+        frames = source.getnframes()
+        minimum = source.getframerate() * MIN_ASR_AUDIO_SECONDS
+        if frames < minimum:
+            # The FFmpeg command produces signed 16-bit PCM, whose silence is zero.
+            silence = bytes((minimum - frames) * source.getnchannels() * source.getsampwidth())
+            padded = io.BytesIO()
+            with wave.open(padded, "wb") as output:
+                output.setparams(source.getparams())
+                output.writeframes(source.readframes(frames) + silence)
+            audio = padded.getvalue()
+    encoded = base64.b64encode(audio).decode("ascii")
     body = {
         "model": api.get("model", "qwen3-asr-flash"),
         "messages": [{"role": "user", "content": [{
@@ -89,6 +124,9 @@ def api_chunk(path, config, opener=None):
         "stream": False,
         "asr_options": {"language": "zh", "enable_itn": True},
     }
+    prompt = config.get("workflow", {}).get("asr_prompt", "")
+    if prompt.strip():
+        body["messages"].insert(0, {"role": "system", "content": [{"type": "text", "text": prompt}]})
     request = urllib.request.Request(api["url"], json.dumps(body).encode("utf-8"),
                                      {"Authorization": "Bearer " + key, "Content-Type": "application/json"})
     # Do not automatically retry a possibly billed request after an ambiguous timeout.
@@ -96,6 +134,8 @@ def api_chunk(path, config, opener=None):
         with (opener or urllib.request.build_opener(NoRedirect).open)(request, timeout=180) as response:
             data = json.load(response)
     except urllib.error.HTTPError as error:
+        if error.code == 429:
+            raise ApiRateLimit(error.headers.get("Retry-After") if error.headers else None) from None
         raise SoundNotesError(f"ASR API returned HTTP {error.code}; response body omitted.") from None
     except (OSError, ValueError) as error:
         raise SoundNotesError("ASR API request failed or returned invalid JSON; retry may incur another charge.") from None
@@ -111,6 +151,53 @@ def api_chunk(path, config, opener=None):
         raise SoundNotesError("ASR API returned an unexpected response structure.") from None
 
 
+def transcribe_api_chunks(chunks, text_dir, config):
+    pending = deque(chunk for chunk in chunks if not (text_dir / (chunk.stem + ".txt")).is_file())
+    done = len(chunks) - len(pending)
+    in_flight = {}
+    retried = set()
+    limit = API_WORKERS
+    resume_at = 0
+    failure = None
+
+    with ThreadPoolExecutor(max_workers=API_WORKERS) as executor:
+        while in_flight or (pending and failure is None):
+            if failure is None:
+                # On explicit throttling, drain the outstanding requests before retrying at one worker.
+                delay = resume_at - time.monotonic()
+                if delay > 0 and not in_flight:
+                    time.sleep(delay)
+                    delay = 0
+                if delay <= 0:
+                    while pending and len(in_flight) < limit:
+                        chunk = pending.popleft()
+                        in_flight[executor.submit(api_chunk, chunk, config)] = chunk
+
+            completed, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+            for future in completed:
+                chunk = in_flight.pop(future)
+                try:
+                    atomic_text(text_dir / (chunk.stem + ".txt"), future.result())
+                    done += 1
+                    print(f"Transcribed {done}/{len(chunks)}", file=sys.stderr, flush=True)
+                except ApiRateLimit as error:
+                    if chunk in retried or error.delay > MAX_RATE_LIMIT_WAIT:
+                        failure = failure or error
+                    else:
+                        retried.add(chunk)
+                        pending.appendleft(chunk)
+                        limit = 1
+                        resume_at = max(resume_at, time.monotonic() + max(1, error.delay))
+                except (SoundNotesError, OSError) as error:
+                    # Keep successful in-flight results, and stop submitting after an ambiguous failure.
+                    failure = failure or error
+
+    if isinstance(failure, OSError):
+        raise SoundNotesError("Could not save an ASR segment. Completed chunks are retained.") from failure
+    if failure is not None:
+        raise failure
+
+
 def source_hash(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -120,15 +207,18 @@ def run_transcription(source, home, config, mode=None, keep_audio=False, force=F
     source = Path(source).expanduser().resolve()
     if not source.is_file() or source.stat().st_size == 0:
         raise SoundNotesError("Input must be a non-empty local video or audio file.")
-    mode = mode or config["mode"]
-    if mode not in {"api", "local"}:
-        raise SoundNotesError("Unknown mode.")
+    mode = mode or "api"
+    if mode != "api":
+        raise SoundNotesError("Only Qwen API transcription is supported.")
     ffmpeg = executable(config.get("ffmpeg", "ffmpeg"))
     chunk_seconds = config.get("chunk_seconds", 60)
     if isinstance(chunk_seconds, bool) or not isinstance(chunk_seconds, int) or not 10 <= chunk_seconds <= 60:
         raise SoundNotesError("chunk_seconds must be an integer between 10 and 60.")
     digest = source_hash(source)
     settings = {"mode": mode, "chunk_seconds": chunk_seconds, "backend": config.get(mode, {})}
+    asr_prompt = config.get("workflow", {}).get("asr_prompt", "")
+    if asr_prompt.strip():
+        settings["asr_prompt"] = asr_prompt
     settings_hash = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:12]
     job = home / "jobs" / (digest[:24] + "-" + settings_hash)
     job.mkdir(parents=True, exist_ok=True)
@@ -172,29 +262,7 @@ def run_transcription(source, home, config, mode=None, keep_audio=False, force=F
                 raise SoundNotesError("No audio chunks were produced.")
             state.update(status="transcribing", chunk_count=len(chunks))
             save_json(manifest_path, state)
-            if mode == "local":
-                local = config["local"]
-                worker_config = {"engine": local.get("engine", "torch"),
-                                 "model_path": str(Path(local["model_path"]).expanduser().absolute()),
-                                 "audio_dir": str(audio_dir), "text_dir": str(text_dir),
-                                 "cache_dir": str(home / "cache")}
-                request_file = job / "worker.json"
-                save_json(request_file, worker_config)
-                environment = os.environ.copy()
-                environment["PYTHONUTF8"] = "1"
-                print("Transcribing with local model…", file=sys.stderr, flush=True)
-                result = subprocess.run([executable(local.get("python", sys.executable)),
-                                         str(Path(__file__).with_name("worker.py")), str(request_file)],
-                                        stdout=log, stderr=log, env=environment, shell=False,
-                                        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
-                if result.returncode:
-                    raise SoundNotesError(f"Local ASR failed; completed chunks are retained. Inspect {log_path}")
-            else:
-                for index, chunk in enumerate(chunks, 1):
-                    target = text_dir / (chunk.stem + ".txt")
-                    if not target.exists():
-                        atomic_text(target, api_chunk(chunk, config))
-                    print(f"Transcribed {index}/{len(chunks)}", file=sys.stderr, flush=True)
+            transcribe_api_chunks(chunks, text_dir, config)
         transcripts = []
         for chunk in chunks:
             target = text_dir / (chunk.stem + ".txt")

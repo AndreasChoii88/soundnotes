@@ -1,21 +1,83 @@
 """Native desktop window; local assets only, no web service or hosted account."""
 import argparse
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+from secrets import token_hex
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
 
+from .agents import AGENTS, DEFAULT_AI_PROMPT, agent_command, process_notes
 from .core import SoundNotesError, atomic_text, check_backend, executable, load_config, save_json
+from .grok_bridge import KEYCHAIN_ENDPOINT as GROK_WEBHOOK_KEYCHAIN, normalize_webhook_token
 
 JOB_ID = re.compile(r"[0-9a-f]{24}-[0-9a-f]{12}\Z")
-MEDIA = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wmv", ".wma"}
+AUDIO = frozenset((".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma", ".aif", ".aiff", ".caf", ".m4b"))
+VIDEO = frozenset((".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".wmv"))
+MEDIA = AUDIO | VIDEO
 HIDDEN = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+
+KEYCHAIN_SERVICE = "SoundNotes Qwen ASR"
+
+
+def _keychain_query(home, endpoint):
+    import Security
+
+    account = hashlib.sha256(f"{home}\n{endpoint}".encode("utf-8")).hexdigest()
+    return {Security.kSecClass: Security.kSecClassGenericPassword,
+            Security.kSecAttrService: KEYCHAIN_SERVICE, Security.kSecAttrAccount: account}
+
+
+def _read_keychain(home, endpoint):
+    if sys.platform != "darwin" or not endpoint:
+        return ""
+    import Security
+
+    query = _keychain_query(home, endpoint)
+    query.update({Security.kSecReturnData: True, Security.kSecMatchLimit: Security.kSecMatchLimitOne})
+    status, data = Security.SecItemCopyMatching(query, None)
+    if status == Security.errSecSuccess:
+        return bytes(data).decode("utf-8")
+    if status == Security.errSecItemNotFound:
+        return ""
+    raise SoundNotesError(f"Cannot read the SoundNotes key from macOS Keychain ({status}).")
+
+
+def _save_keychain(home, endpoint, key):
+    import Security
+
+    query = _keychain_query(home, endpoint)
+    data = {Security.kSecValueData: key.encode("utf-8")}
+    status, _ = Security.SecItemAdd(query | data, None)
+    if status == Security.errSecDuplicateItem:
+        status = Security.SecItemUpdate(query, data)
+    if status != Security.errSecSuccess:
+        raise SoundNotesError(f"Cannot save the SoundNotes key to macOS Keychain ({status}).")
+
+
+def _job_may_be_running(directory, lock):
+    # The CLI may have acquired the lock just before updating result.json.
+    try:
+        if sys.platform == "win32" or time.time() - lock.stat().st_mtime < 30:
+            return True
+        record = json.loads((directory / "result.json").read_text(encoding="utf-8"))
+        pid = record.get("pid")
+        if type(pid) is int and pid > 0:
+            os.kill(pid, 0)
+            return True
+        return record.get("status") in {"extracting", "transcribing"}
+    except (ProcessLookupError, FileNotFoundError):
+        return False
+    except (OSError, ValueError, AttributeError, OverflowError):
+        return True
 
 
 class DesktopApi:
@@ -24,11 +86,23 @@ class DesktopApi:
         self._window = None
         self._lock = threading.RLock()
         self._busy = False
+        self._agent_jobs = set()
+        self._closing_requested = False
+        self._batch = []
         self._process = None
         self._selection = None
         self._job = None
         self._error = ""
-        self._mode = load_config(self._home)["mode"]
+        config = load_config(self._home)
+        api = config.get("api", {})
+        self._key_endpoint = api.get("url", "")
+        self._api_key = os.environ.get(api.get("key_env", "DASHSCOPE_API_KEY"), "")
+        self._keychain_error = ""
+        if not self._api_key:
+            try:
+                self._api_key = _read_keychain(self._home, self._key_endpoint)
+            except SoundNotesError as error:
+                self._keychain_error = str(error)
         self._previews = {}
         try:
             language = json.loads((self._home / "preferences.json").read_text(encoding="utf-8")).get("language", "en")
@@ -46,8 +120,13 @@ class DesktopApi:
                 continue
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
-                records.append({"id": path.parent.name, "name": Path(record["source"]).name,
-                                "source": record["source"], "status": record["status"],
+                status = record["status"]
+                if status in {"extracting", "transcribing"}:
+                    if not _job_may_be_running(path.parent, path.with_name(".lock")):
+                        status = "incomplete"
+                records.append({"id": path.parent.name, "name": record.get("name") or Path(record["source"]).name,
+                                "source": record["source"], "status": status,
+                                "kind": "audio" if Path(record["source"]).suffix.lower() in AUDIO else "video",
                                 "mode": record.get("mode", "local"), "time": record.get("started_at", 0)})
             except (OSError, ValueError, KeyError):
                 continue
@@ -65,18 +144,25 @@ class DesktopApi:
         key = str(path)
         if key in self._previews:
             return self._previews[key]
-        info = {"poster": "", "duration": "", "exists": path.is_file()}
-        if path.is_file():
+        is_audio = path.suffix.lower() in AUDIO
+        info = {"poster": "", "duration": "", "exists": path.is_file(),
+                "kind": "audio" if is_audio else "video"}
+        if info["exists"]:
             try:
                 ffmpeg = executable(load_config(self._home).get("ffmpeg", "ffmpeg"))
-                result = subprocess.run([ffmpeg, "-hide_banner", "-nostdin", "-i", str(path),
-                                         "-frames:v", "1", "-vf", "scale=640:-2", "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"],
+                # Audio previews probe the duration without decoding a cover image or playing the file.
+                output = (
+                    ["-map", "0:a:0", "-t", "0", "-f", "null", "-"]
+                    if is_audio
+                    else ["-frames:v", "1", "-vf", "scale=640:-2", "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"]
+                )
+                result = subprocess.run([ffmpeg, "-hide_banner", "-nostdin", "-i", str(path), *output],
                                         capture_output=True, timeout=15, creationflags=HIDDEN)
                 match = re.search(r"Duration: (\d+):(\d+):(\d+)", result.stderr.decode("utf-8", errors="replace"))
                 if match:
                     h, m, s = map(int, match.groups())
                     info["duration"] = f"{h:02}:{m:02}:{s:02}" if h else f"{m:02}:{s:02}"
-                if result.returncode == 0 and result.stdout.startswith(b"\xff\xd8"):
+                if not is_audio and result.returncode == 0 and result.stdout.startswith(b"\xff\xd8"):
                     info["poster"] = "data:image/jpeg;base64," + base64.b64encode(result.stdout).decode("ascii")
             except (OSError, subprocess.TimeoutExpired, SoundNotesError):
                 pass
@@ -91,7 +177,7 @@ class DesktopApi:
             busy = self._busy
             error = self._error
             process = self._process
-            mode = self._mode
+            batch = [item.copy() for item in self._batch]
         record, text, transcript = {}, "", ""
         if job_id:
             directory = self._job_dir(job_id)
@@ -102,107 +188,368 @@ class DesktopApi:
                     transcript = str(directory / "transcript.md")
             except (OSError, ValueError):
                 pass
-        progress = {"done": 0, "total": 0, "stage": "preparing"}
+        progress = {"job_id": None, "done": 0, "total": 0, "stage": "preparing"}
         if busy and process:
             for item in records:
                 directory = self._job_dir(item["id"])
                 try:
                     status = json.loads((directory / "result.json").read_text(encoding="utf-8"))
                     if status.get("pid") == process.pid:
-                        progress = {"done": len(list((directory / "chunks").glob("chunk-*.txt"))),
+                        progress = {"job_id": item["id"],
+                                    "done": len(list((directory / "chunks").glob("chunk-*.txt"))),
                                     "total": status.get("chunk_count", 0), "stage": status["status"]}
                         break
                 except (OSError, ValueError):
                     pass
         config = load_config(self._home)
-        return {"language": self._language, "history": records, "job_id": job_id, "source": str(selection) if selection else "",
-                "name": selection.name if selection else "", "preview": self._preview(selection) if selection else {},
+        workflow = config["workflow"]
+        agent = workflow.get("agent", "alma")
+        ai_result = self._agent_result(job_id)
+        return {"agent": agent, "ai_result": ai_result,
+                "ai_current": ai_result.get("prompt_hash") == self._agent_signature(workflow, record),
+                "language": self._language, "history": records, "job_id": job_id, "source": str(selection) if selection else "",
+                "name": record.get("name") or (selection.name if selection else ""),
+                "preview": self._preview(selection) if selection and not record.get("merged") else {},
                 "text": text, "transcript": transcript, "record": record, "busy": busy, "error": error,
-                "mode": mode, "progress": progress, "model": "Qwen3-ASR · 0.6B" if config.get("local", {}).get("engine") != "mlx" else "Qwen3-ASR · MLX",
-                "api_ready": bool(os.environ.get(config.get("api", {}).get("key_env", "DASHSCOPE_API_KEY")))}
+                "mode": "api", "progress": progress, "batch": batch,
+                "api_ready": bool(self._key_for(config)),
+                "keychain_supported": sys.platform == "darwin", "keychain_error": self._keychain_error}
 
     def select_job(self, job_id):
         directory = self._job_dir(job_id)
-        record = json.loads((directory / "result.json").read_text(encoding="utf-8"))
         with self._lock:
             if self._busy:
                 raise SoundNotesError("Wait for the current transcription to finish.")
+            record = json.loads((directory / "result.json").read_text(encoding="utf-8"))
+            self._batch = []
             self._selection = Path(record["source"])
             self._job = job_id
-            self._mode = record.get("mode", "local")
             self._error = ""
         return self.get_state()
 
-    def choose_file(self):
-        import webview
-        paths = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False,
-                    file_types=("Video and audio (*.mp4;*.mov;*.mkv;*.webm;*.avi;*.m4v;*.wav;*.mp3;*.m4a;*.aac;*.flac;*.ogg;*.opus;*.wmv;*.wma)",))
-        if not paths:
-            return None
-        return self.select_file(paths[0])
-
-    def select_file(self, value):
-        path = Path(value).expanduser().resolve()
-        if not path.is_file() or path.suffix.lower() not in MEDIA:
-            raise SoundNotesError("Select an existing video or audio file.")
+    def delete_job(self, job_id):
+        directory = self._job_dir(job_id)
         with self._lock:
             if self._busy:
                 raise SoundNotesError("Wait for the current transcription to finish.")
-            self._selection, self._job, self._error = path, None, ""
+            if self._agent_result(job_id).get("status") in {"running", "publishing"}:
+                raise SoundNotesError("Wait for the AI task to finish.")
+            if not (directory / "result.json").is_file():
+                raise SoundNotesError("This transcription record no longer exists.")
+            lock = directory / ".lock"
+            try:
+                descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                if _job_may_be_running(directory, lock):
+                    raise SoundNotesError("This record is still being processed.")
+                reserved = False
+            else:
+                os.close(descriptor)
+                reserved = True
+            # Detach the locked directory so a retry cannot write into it during deletion.
+            deleting = directory.with_name(f".deleting-{job_id}-{token_hex(4)}")
+            try:
+                directory.rename(deleting)
+            except OSError:
+                if reserved:
+                    lock.unlink(missing_ok=True)
+                raise
+            try:
+                shutil.rmtree(deleting)
+            except OSError:
+                if not directory.exists():
+                    deleting.rename(directory)
+                    if reserved:
+                        lock.unlink(missing_ok=True)
+                raise
+            if self._job == job_id:
+                self._job = None
+                self._selection = None
+                self._batch = []
+                self._error = ""
+            else:
+                self._batch = [item for item in self._batch if item.get("job_id") != job_id]
         return self.get_state()
 
-    def start(self, mode, force=False):
-        if mode not in {"local", "api"}:
-            raise SoundNotesError("Select a local model or API.")
-        config = load_config(self._home)
-        check_backend(config, mode)
+    @staticmethod
+    def _agent_signature(workflow, record):
+        fields = [workflow.get("agent", "alma"), workflow.get("ai_prompt", DEFAULT_AI_PROMPT),
+                  record.get("finished_at")]
+        return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+    def _agent_result(self, job_id):
+        if not job_id:
+            return {}
+        directory = self._job_dir(job_id)
+        try:
+            result = json.loads((directory / "ai-result.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            result = {}
         with self._lock:
-            if self._busy:
-                raise SoundNotesError("A transcription is already running.")
-            if not self._selection or not self._selection.is_file():
-                raise SoundNotesError("Import a recording first.")
-            self._busy, self._mode, self._error = True, mode, ""
-            source = str(self._selection)
-        threading.Thread(target=self._run, args=(source, mode, bool(force)), daemon=True).start()
+            if job_id in self._agent_jobs and result.get("status") not in {"running", "publishing"}:
+                return {"status": "running"}
+        if result.get("status") in {"running", "publishing"}:
+            pid = result.get("pid")
+            try:
+                if type(pid) is not int or pid <= 0 or (pid == os.getpid() and job_id not in self._agent_jobs):
+                    raise ProcessLookupError()
+                if sys.platform != "win32":
+                    os.kill(pid, 0)
+            except ProcessLookupError:
+                publishing = result["status"] == "publishing"
+                result["status"] = "publication_unconfirmed" if publishing else "failed"
+                result["error"] = ("Feishu creation could not be confirmed. Check Feishu before retrying."
+                                   if publishing else "The AI task was interrupted.")
+            except PermissionError:
+                pass
+        return result
+
+    def start_agent(self, job_id):
+        directory = self._job_dir(job_id)
+        with self._lock:
+            if self._busy or job_id in self._agent_jobs:
+                raise SoundNotesError("Wait for the current task to finish.")
+            record = json.loads((directory / "result.json").read_text(encoding="utf-8"))
+            if record.get("status") != "complete" or not (directory / "transcript.md").is_file():
+                raise SoundNotesError("Finish transcription before handing it to AI.")
+            config = load_config(self._home)
+            workflow = config["workflow"]
+            agent = workflow.get("agent", "alma")
+            prompt = workflow.get("ai_prompt", DEFAULT_AI_PROMPT)
+            if not prompt.strip():
+                raise SoundNotesError("Enter an AI prompt in Settings first.")
+            previous = self._agent_result(job_id)
+            signature = self._agent_signature(workflow, record)
+            if previous.get("status") in {"running", "publishing", "publication_unconfirmed"}:
+                raise SoundNotesError(previous.get("error") or "An AI task is already running.")
+            if previous.get("status") == "complete" and previous.get("prompt_hash") == signature:
+                return {"ok": True}
+            command = agent_command(agent, workflow.get("grok_path", ""))
+            environment = self._worker_environment(config, "")
+            environment["PATH"] = os.pathsep.join([str(Path.home() / ".local/bin"), environment.get("PATH", "")])
+            if agent == "grok":
+                webhook_url = str(workflow.get("grok_webhook_url", "")).strip()
+                if webhook_url:
+                    environment["SOUNDNOTES_GROK_WEBHOOK_URL"] = webhook_url
+                webhook_token = normalize_webhook_token(_read_keychain(self._home, GROK_WEBHOOK_KEYCHAIN))
+                if webhook_token:
+                    environment["SOUNDNOTES_GROK_WEBHOOK_TOKEN"] = webhook_token
+            name = record.get("name") or Path(record["source"]).stem
+            save_json(directory / "ai-result.json", {"status": "running", "agent": agent, "pid": os.getpid()})
+            self._agent_jobs.add(job_id)
+            threading.Thread(target=self._run_agent, args=(job_id, agent, command, prompt, directory, name,
+                                                           environment, signature), daemon=True).start()
         return {"ok": True}
 
-    def _run(self, source, mode, force):
+    def _run_agent(self, job_id, agent, command, prompt, directory, name, environment, signature):
         try:
-            python = str(Path(sys.executable).with_name("python.exe")) if sys.platform == "win32" else sys.executable
-            command = [python, "-m", "soundnotes", "--home", str(self._home), "transcribe", source, "--mode", mode]
-            if force:
-                command.append("--force")
-            environment = os.environ.copy()
-            environment["PYTHONUTF8"] = "1"
-            with (self._home / "gui-process.log").open("a", encoding="utf-8") as log:
+            result = process_notes(agent, command, prompt, directory, name, environment)
+            result["prompt_hash"] = signature
+            save_json(directory / "ai-result.json", result)
+        finally:
+            with self._lock:
+                self._agent_jobs.discard(job_id)
+
+    def open_agent_result(self, kind, job_id):
+        result = self._agent_result(job_id)
+        if kind == "markdown" and result.get("markdown"):
+            target = self._job_dir(job_id) / "ai-notes.md"
+            if not target.is_file():
+                raise SoundNotesError("The Markdown file is unavailable.")
+            target = str(target)
+        elif kind == "feishu" and result.get("feishu_url"):
+            target = result["feishu_url"]
+        else:
+            raise SoundNotesError("This result is not available.")
+        if sys.platform == "win32":
+            os.startfile(target)
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", target])
+        return {"ok": True}
+
+    def choose_file(self, kind="media"):
+        import webview
+        filters = {
+            "media": ("Video and audio", "视频和音频", MEDIA),
+            "audio": ("Audio", "音频", AUDIO),
+            "video": ("Video", "视频", VIDEO),
+        }
+        if kind not in filters:
+            raise SoundNotesError("Select a supported media type.")
+        english, chinese, extensions = filters[kind]
+        label = chinese if self._language == "zh-CN" else english
+        patterns = ";".join("*" + extension for extension in sorted(extensions))
+        paths = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=True,
+                                               file_types=(f"{label} ({patterns})",))
+        if paths:
+            return self.select_files(paths)
+
+    def select_file(self, value):
+        return self.select_files([value])
+
+    def select_files(self, values):
+        if not isinstance(values, (list, tuple)) or not values or any(not isinstance(value, str) for value in values):
+            raise SoundNotesError("Select one or more video or audio files.")
+        paths = list(dict.fromkeys(Path(value).expanduser().resolve() for value in values))
+        for path in paths:
+            if not path.is_file() or path.suffix.lower() not in MEDIA:
+                raise SoundNotesError(f"Unsupported or missing media file: {path.name}")
+        with self._lock:
+            if self._busy:
+                raise SoundNotesError("Wait for the current transcription to finish.")
+            self._batch = [{"source": str(path), "name": path.name, "status": "pending", "error": ""}
+                           for path in paths] if len(paths) > 1 else []
+            self._selection, self._job, self._error = paths[0], None, ""
+        return self.get_state()
+
+    def _key_for(self, config):
+        return self._api_key if config.get("api", {}).get("url", "") == self._key_endpoint else ""
+
+    def _worker_environment(self, config, key):
+        environment = os.environ.copy()
+        name = config.get("api", {}).get("key_env", "DASHSCOPE_API_KEY")
+        environment.pop(name, None)
+        if key:
+            environment[name] = key
+        environment["PYTHONUTF8"] = "1"
+        return environment
+
+    def start(self, mode, force=False, output="separate"):
+        if mode != "api":
+            raise SoundNotesError("Only Qwen API transcription is supported.")
+        if output not in ("separate", "merge"):
+            raise SoundNotesError("Select separate or merged output.")
+        with self._lock:
+            config = load_config(self._home)
+            environment = self._worker_environment(config, self._key_for(config))
+            if self._busy:
+                raise SoundNotesError("A transcription is already running.")
+            if not self._selection or (not self._batch and not self._selection.is_file()):
+                raise SoundNotesError("Import a recording first.")
+            queued = [item for item in self._batch if item["status"] in {"pending", "failed"}]
+            current = {}
+            if self._job:
+                current = json.loads((self._job_dir(self._job) / "result.json").read_text(encoding="utf-8"))
+            if current.get("merged") or (self._batch and not queued and output != "merge"):
+                raise SoundNotesError("This batch is complete. Import files to start another batch.")
+            if queued or not self._batch:
+                check_backend(config, mode, environment)
+            self._busy, self._error = True, ""
+            self._closing_requested = False
+            source = str(self._selection)
+            merge = output == "merge" and bool(self._batch)
+            is_batch = bool(self._batch)
+        threading.Thread(target=self._run, args=(source, mode, bool(force), environment, queued, merge, is_batch),
+                         daemon=True).start()
+        return {"ok": True}
+
+    def _transcribe(self, source, mode, force, environment):
+        python = str(Path(sys.executable).with_name("python.exe")) if sys.platform == "win32" else sys.executable
+        command = [python, "-m", "soundnotes", "--home", str(self._home), "transcribe", source, "--mode", mode]
+        if force:
+            command.append("--force")
+        with (self._home / "gui-process.log").open("a", encoding="utf-8") as log:
+            with self._lock:
+                if self._closing_requested:
+                    return None
                 process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log, env=environment,
                           creationflags=HIDDEN | subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
                           start_new_session=sys.platform != "win32")
-                with self._lock:
-                    self._process = process
-                output, _ = process.communicate()
+                self._process = process
+            output, _ = process.communicate()
+        try:
             result = json.loads(output.decode("utf-8"))
+        except (UnicodeError, ValueError):
+            raise SoundNotesError("Transcription process ended without a result. Check the log and retry.") from None
+        if process.returncode or not result.get("ok"):
+            raise SoundNotesError(result.get("error", "Transcription failed. Check the log and retry."))
+        return Path(result["result"]).parent.name
+
+    def _merge_batch(self, mode, started_at):
+        text_parts, markdown_parts = [], []
+        total_chunks = 0
+        sources = []
+        for item in self._batch:
+            directory = self._job_dir(item["job_id"])
+            source_record = json.loads((directory / "result.json").read_text(encoding="utf-8"))
+            transcript = (directory / "transcript.txt").read_text(encoding="utf-8").strip()
+            name = " ".join(item["name"].splitlines())
+            markdown_name = re.sub(r"[^\w\s-]", lambda match: chr(92) + match[0], name)
+            text_parts.append(f"{name}\n\n{transcript}")
+            markdown_parts.append(f"## {markdown_name}\n\n{transcript}")
+            sources.append(item["source"])
+            total_chunks += source_record.get("chunk_count", 0)
+
+        main_name = " ".join(Path(sources[0]).stem.splitlines())
+        title = (f"{main_name} 等 {len(sources)} 个文件 · 合并转写" if self._language == "zh-CN"
+                 else f"{main_name} and {len(sources)-1} more · Merged transcript")
+        merged_id = f"{token_hex(12)}-{token_hex(6)}"
+        destination = self._job_dir(merged_id)
+        destination.mkdir()
+        text_path, markdown_path = destination / "transcript.txt", destination / "transcript.md"
+        atomic_text(text_path, "\n\n".join(text_parts) + "\n")
+        atomic_text(markdown_path, "# " + title + "\n\n" + "\n\n".join(markdown_parts) + "\n")
+        save_json(destination / "result.json", {
+            "name": title, "source": sources[0], "sources": sources, "merged": True, "status": "complete",
+            "mode": mode, "chunk_count": total_chunks, "started_at": started_at, "finished_at": int(time.time()),
+            "text": str(text_path), "transcript": str(markdown_path),
+        })
+        return merged_id
+
+    def _run(self, source, mode, force, environment, queued, merge, is_batch):
+        started_at = int(time.time())
+        try:
+            for item in queued if is_batch else [None]:
+                with self._lock:
+                    if self._closing_requested:
+                        break
+                    if item is not None:
+                        source = item["source"]
+                        self._selection, self._job = Path(source), None
+                        item.update(status="running", error="")
+                    self._error = ""
+                try:
+                    job_id = self._transcribe(source, mode, force and item is None, environment)
+                    with self._lock:
+                        if job_id is not None:
+                            self._job = job_id
+                            if item is not None:
+                                item.update(status="complete", job_id=job_id)
+                except Exception as error:
+                    with self._lock:
+                        self._error = str(error)
+                        if item is not None:
+                            item.update(status="failed", error=self._error)
+                finally:
+                    with self._lock:
+                        self._process = None
             with self._lock:
-                if process.returncode or not result.get("ok"):
-                    self._error = result.get("error", "Transcription failed. Check the log and retry.")
-                else:
-                    self._job = Path(result["result"]).parent.name
-        except Exception as error:
-            with self._lock:
-                self._error = str(error)
+                if merge and not self._closing_requested and all(item["status"] == "complete" for item in self._batch):
+                    try:
+                        self._job = self._merge_batch(mode, started_at)
+                    except (OSError, ValueError, KeyError) as error:
+                        self._error = f"Could not merge the transcripts: {error}"
         finally:
             with self._lock:
                 self._busy = False
-                self._process = None
 
     def get_settings(self):
         config = load_config(self._home)
-        return {"mode": config["mode"], "ffmpeg": config.get("ffmpeg", "ffmpeg"),
-                "engine": config.get("local", {}).get("engine", "torch"),
-                "python": config.get("local", {}).get("python", sys.executable),
-                "model_path": config.get("local", {}).get("model_path", ""),
+        workflow = config["workflow"]
+        webhook_configured = False
+        try:
+            webhook_configured = bool(_read_keychain(self._home, GROK_WEBHOOK_KEYCHAIN))
+        except SoundNotesError:
+            webhook_configured = False
+        return {"agent": workflow.get("agent", "alma"), "asr_prompt": workflow.get("asr_prompt", ""),
+                "ai_prompt": workflow.get("ai_prompt", DEFAULT_AI_PROMPT),
+                "grok_path": workflow.get("grok_path", ""),
+                "grok_webhook_url": workflow.get("grok_webhook_url", ""),
+                "grok_webhook_configured": webhook_configured,
+                "mode": config["mode"], "ffmpeg": config.get("ffmpeg", "ffmpeg"),
                 "url": config.get("api", {}).get("url", ""),
-                "api_ready": bool(os.environ.get(config.get("api", {}).get("key_env", "DASHSCOPE_API_KEY")))}
+                "api_ready": bool(self._key_for(config)),
+                "keychain_supported": sys.platform == "darwin", "keychain_error": self._keychain_error}
 
     def set_language(self, language):
         if not isinstance(language, str) or language not in {"en", "zh-CN"}:
@@ -214,19 +561,18 @@ class DesktopApi:
 
     def choose_setting(self, field):
         import webview
-        if field not in {"python", "model_path", "ffmpeg"}:
+        if field != "ffmpeg":
             raise SoundNotesError("Invalid path setting.")
         with self._lock:
             if self._busy:
                 raise SoundNotesError("Wait for the current transcription to finish.")
-        kind = webview.FileDialog.FOLDER if field == "model_path" else webview.FileDialog.OPEN
-        paths = self._window.create_file_dialog(kind, allow_multiple=False)
+        paths = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False)
         return str(paths[0]) if paths else None
 
     def check_environment(self):
         config = load_config(self._home)
         executable(config.get("ffmpeg", "ffmpeg"))
-        check_backend(config, config["mode"])
+        check_backend(config, config["mode"], self._worker_environment(config, self._key_for(config)))
         return {"ok": True}
 
     def save_settings(self, values):
@@ -234,37 +580,62 @@ class DesktopApi:
             if self._busy:
                 raise SoundNotesError("Wait for transcription to finish before changing settings.")
             old = load_config(self._home)
-            mode = values.get("mode")
-            engine = values.get("engine")
-            if mode not in {"local", "api"} or engine not in {"torch", "mlx"}:
-                raise SoundNotesError("Invalid mode or backend.")
-            key_env = old.get("api", {}).get("key_env", "DASHSCOPE_API_KEY")
-            config = {"mode": mode, "ffmpeg": str(values.get("ffmpeg", "")), "chunk_seconds": 60,
-                      "local": {"engine": engine, "python": str(values.get("python", "")), "model_path": str(values.get("model_path", ""))},
-                      "api": {"model": "qwen3-asr-flash", "url": str(values.get("url", "")), "key_env": key_env}}
+            old_api = old.get("api", {})
+            key_env = old_api.get("key_env", "DASHSCOPE_API_KEY")
+            config = {"mode": "api", "ffmpeg": str(values.get("ffmpeg", "")), "chunk_seconds": old.get("chunk_seconds", 60),
+                      "api": {"model": old_api.get("model", "qwen3-asr-flash"),
+                              "url": str(values.get("url", "")), "key_env": key_env}}
+            previous_workflow = old["workflow"]
+            workflow = {name: values.get(name, previous_workflow.get(name, default))
+                        for name, default in {"agent": "alma", "asr_prompt": "", "ai_prompt": DEFAULT_AI_PROMPT,
+                                              "grok_path": "", "grok_webhook_url": ""}.items()}
+            workflow["grok_webhook_url"] = str(workflow.get("grok_webhook_url", "")).strip()
+            webhook_key = normalize_webhook_token(str(values.get("grok_webhook_key", "") or ""))
+            if not all(isinstance(value, str) and "\x00" not in value for value in workflow.values()):
+                raise SoundNotesError("Invalid AI settings.")
+            if workflow["agent"] not in AGENTS:
+                raise SoundNotesError("Select a supported AI assistant.")
             executable(config["ffmpeg"])
             key = str(values.get("key", "")).strip()
-            old_key = os.environ.get(key_env)
-            try:
-                if key:
-                    os.environ[key_env] = key
-                check_backend(config, mode)
-                quote = lambda value: json.dumps(value, ensure_ascii=False)
-                lines = [f'mode = {quote(mode)}', f'ffmpeg = {quote(config["ffmpeg"])}', 'chunk_seconds = 60', '']
-                for section in ("local", "api"):
-                    lines.append(f"[{section}]")
-                    lines.extend(f"{name} = {quote(value)}" for name, value in config[section].items())
-                    lines.append("")
-                atomic_text(self._home / "config.toml", "\n".join(lines))
-            except BaseException:
-                if old_key is None:
-                    os.environ.pop(key_env, None)
-                else:
-                    os.environ[key_env] = old_key
-                raise
-            self._mode = mode
+            endpoint = config["api"]["url"]
+            active_key = key or self._key_for(config)
+            if not active_key and endpoint != self._key_endpoint:
+                active_key = _read_keychain(self._home, endpoint)
+            environment = self._worker_environment(config, active_key)
+            if active_key or endpoint != old_api.get("url"):
+                check_backend(config, "api", environment)
+            quote = lambda value: json.dumps(value, ensure_ascii=False)
+            lines = ['mode = "api"', f'ffmpeg = {quote(config["ffmpeg"])}',
+                     f'chunk_seconds = {config["chunk_seconds"]}', "", "[api]"]
+            lines.extend(f"{name} = {quote(value)}" for name, value in config["api"].items())
+            lines.extend(["", "[workflow]"])
+            lines.extend(f"{name} = {quote(value)}" for name, value in workflow.items())
+            lines.append("")
+            config_path = self._home / "config.toml"
+            previous = config_path.read_text(encoding="utf-8")
+            atomic_text(config_path, "\n".join(lines))
+            saved_to_keychain = bool(key) and sys.platform == "darwin"
+            webhook_key_saved = bool(webhook_key) and sys.platform == "darwin"
+            if saved_to_keychain or webhook_key_saved:
+                try:
+                    if saved_to_keychain:
+                        _save_keychain(self._home, endpoint, key)
+                    if webhook_key_saved:
+                        _save_keychain(self._home, GROK_WEBHOOK_KEYCHAIN, webhook_key)
+                except Exception:
+                    atomic_text(config_path, previous)
+                    raise
+            self._key_endpoint, self._api_key = endpoint, active_key
+            self._keychain_error = ""
             self._previews.clear()
-        return {"ok": True, "session_key": bool(key)}
+        webhook_configured = bool(webhook_key)
+        if not webhook_configured:
+            try:
+                webhook_configured = bool(_read_keychain(self._home, GROK_WEBHOOK_KEYCHAIN))
+            except SoundNotesError:
+                webhook_configured = False
+        return {"ok": True, "session_key": bool(key), "keychain_saved": saved_to_keychain,
+                "grok_webhook_configured": webhook_configured}
 
     def export_text(self, extension="txt"):
         import webview
@@ -289,7 +660,7 @@ class DesktopApi:
         return {"path": str(destination)}
 
     def open_item(self, kind):
-        if kind == "video":
+        if kind in ("original", "video"):
             with self._lock:
                 path = self._selection
             if not path or path.suffix.lower() not in MEDIA or not path.is_file():
@@ -306,13 +677,18 @@ class DesktopApi:
 
     def _closing(self):
         with self._lock:
-            busy, process = self._busy, self._process
+            busy = self._busy
+            if self._agent_jobs:
+                return False
         if not busy:
             return True
         if not self._window.create_confirmation_dialog("Transcription running", "Closing interrupts this task. Completed chunks will be retained. Close the window?"):
             return False
+        with self._lock:
+            self._closing_requested = True
+            process = self._process
         if not process:
-            return False
+            return True
         if process.poll() is None:
             if sys.platform == "win32":
                 subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, creationflags=HIDDEN)
@@ -337,7 +713,7 @@ class DesktopApi:
             paths = [item["pywebviewFullPath"] for item in files if item.get("pywebviewFullPath")]
             if not paths:
                 raise SoundNotesError("Use Import file. This system did not provide a path for the dropped file.")
-            state = self.select_file(paths[0])
+            state = self.select_files(paths)
             self._window.evaluate_js("setPage('workspace'); render(" + json.dumps(state, ensure_ascii=False) + ", true)")
         except Exception as error:
             self._window.evaluate_js("toast(" + json.dumps(str(error), ensure_ascii=False) + ")")

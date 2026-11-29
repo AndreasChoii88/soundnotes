@@ -2,7 +2,7 @@
 <h1 align="center">SoundNotes</h1>
 <p align="center">课堂视频变文字，Codex / DeepSeek Harness 整理笔记，再写入飞书。</p>
 
-SoundNotes 提供桌面工作台，也保留给 Codex / DeepSeek Harness 调用的命令行入口。默认使用本地千问 ASR，也能明确切换到千问 API。它不调用总结大模型，不自动上传飞书。
+SoundNotes 提供桌面工作台，也保留给 Codex / DeepSeek Harness 调用的命令行入口。转写使用千问 API。桌面版可将已完成的转写稿交给用户选定的 AI，并按 AI 提示词导入飞书。
 
 **视频/音频 → FFmpeg → 分段中文转写 → 结果文件 → AI 助手总结 → 飞书 CLI**
 
@@ -12,12 +12,12 @@ SoundNotes 提供桌面工作台，也保留给 Codex / DeepSeek Harness 调用�
 
 - **Import / 导入**：选择或拖入视频/音频，打开转写工作区；最近一条记录可直接打开。
 - **Library / 资料库**：读取真实转写记录，支持文件名搜索、按完成状态筛选及打开原文。源视频已移动时，已有原文仍可查看，预览会提示原文件不可用。
-- **Settings / 设置**：配置本地模型或 API，选择路径、检查已保存的环境配置，以及切换 English / 简体中文。
-- **Transcript / 转写原文**：原文搜索、复制、TXT/Markdown 导出、打开文件夹与复制助手整理指令；长文独立滚动。
+- **Settings / 设置**：配置千问 API 和 FFmpeg，检查已保存的环境配置，选择 AI 助手、编辑提示词，以及切换 English / 简体中文。
+- **Transcript / 转写原文**：原文搜索、复制、TXT/Markdown 导出、打开文件夹与交给 AI；长文独立滚动。
 
 语言切换即时生效，保存到数据目录的 preferences.json；关闭重开后保留。它只影响界面，不翻译转写稿、不修改模型/API配置。底层模型或操作系统提供的技术诊断、原生文件选择窗口可能仍使用其自身语言。
 
-“Export audio / 导出音频”目前显示 Coming soon / 即将支持，尚未实现独立音频导出。本版没有新增自动总结、自动上传或付费模式回退。
+“Export audio / 导出音频”目前显示 Coming soon / 即将支持，尚未实现独立音频导出。点击「交给 AI」可开始整理，并根据提示词导入飞书。
 
 ## 程序 + AI 助手 skill 一起安装（v0.5）
 
@@ -64,7 +64,7 @@ Harness 总结使用它自身配置的模型/额度，Codex 总结使用 Codex �
 ### 首次准备
 
 - **FFmpeg**：先用 `ffmpeg -version` 确认可用，或在 SoundNotes 设置中填写已安装的 FFmpeg 路径。Mac 可通过自己的 Homebrew 安装 `ffmpeg`；Windows 可通过系统包管理器或官方发行渠道安装。
-- **ASR**：按下文“本地模型”配置独立模型解释器和模型目录；或者选择 API 模式，设置自己的 `DASHSCOPE_API_KEY`。安装器不会自动下载模型或发起收费请求，初次 `doctor` 提示模型未配置不等于安装失败。
+- **ASR**：配置千问 API 接口地址和 Key。安装器不会发起收费请求。
 - **飞书**：需要 Node.js/npm，执行 `npm install -g @larksuite/cli`；已有 CLI 则直接复用。用 `lark-cli auth status --json --verify` 检查自己的身份；首次应用配置和授权按 `lark-cli config init --help`、`lark-cli auth login --help` 及官方指引完成。不要复制别人的登录凭据。
 - **AI 助手**：需要安装 Codex 或 DeepSeek Harness，并配置自己的模型/账号。安装 skill 后打开新对话，让它重新发现技能。
 
@@ -94,15 +94,15 @@ Mac，默认路径：
 
 正文五类为核心知识点、深度解析、实操步骤、案例分析、重点总结：有原文依据才写，不凑结构。联网补充统一放文末，正文保留标注。
 
-**运行边界**：这是 Codex / DeepSeek Harness 内的联动，不是 GUI 中独立运行的自动总结机器人。总结会消耗当前助手所用模型的 token；转写 API 按服务商计费。本地转写不调用总结模型。飞书首次登录与授权仍由使用者本人完成。
+**运行边界**：这是 Codex / DeepSeek Harness 内的联动，不是 GUI 中独立运行的自动总结机器人。总结会消耗当前助手所用模型的 token；转写 API 按服务商计费。飞书首次登录与授权仍由使用者本人完成。
 
-源码可以在其他机器上重新安装。每位使用者需按本页说明准备运行环境，并自行配置本地模型或 API Key，以及可选的飞书授权。
+源码可以在其他机器上重新安装。每位使用者需按本页说明准备运行环境，并自行配置千问 API Key，以及可选的飞书授权。
 
 ## 功能
 
 - 支持 Windows / macOS 的命令行流程；路径含空格、中文也能处理。
-- 本地 Qwen3-ASR-0.6B，或者千问 Qwen3-ASR-Flash API。失败时不会偷偷切换付费 API。
-- 固定每段最多 60 秒，单批次推理；每段完成即保存，失败后可重新运行续接。
+- 千问 Qwen3-ASR-Flash API。失败后可以从已完成的分段继续。
+- 音频按段并发转写，每段完成即保存，失败可续跑。送给千问前，短于 2 秒的分段会补静音。
 - 同一文件、同一配置已完成时直接返回结果，不重复识别。
 - 标准输出只有简短 JSON；原文在 UTF-8 文本/Markdown 文件中，无时间戳。
 - 模型、日志、录音和 API Key 不打进开源仓库。临时音频成功后自动清理。
@@ -120,7 +120,7 @@ soundnotes-gui
 
 图形窗口提供：导入/拖入媒体文件、查看最近转写、实际视频预览图与系统播放器入口、转写进度、完整原文阅读、关键词搜索、复制全文、TXT/Markdown 导出、打开结果文件夹，以及配置设置。
 
-原文不会自动润色或改写；点击“复制整理指令”后交给 AI 助手，即可按原有流程继续整理笔记和写入飞书。API 模式会明确标出按量计费，重新转写需要确认。设置中输入的 API Key 仅保存在当前进程内，关闭程序即失效；不会写入 TOML。
+原文不会自动润色或改写；转写完成后点击「交给 AI」，即可让设置里选定的助手处理转写稿。API 模式会明确标出按量计费，重新转写需要确认。macOS 上，在设置中保存的 API Key 会写入钥匙串，下次启动时按当前接口地址读取。其他平台的界面密钥仅在当前进程内有效。密钥不会写入 TOML。
 
 Windows 使用系统 WebView2 组件，Mac 使用 WebKit。界面可在本机窗口运行，不依赖外部网站。配置、历史和 WebView 缓存都保存在所选数据目录中。Windows 上优先用 `pythonw -m soundnotes.gui` 启动，可避免弹出终端。
 
@@ -143,25 +143,17 @@ soundnotes --home "D:/软件/SoundNotes/data" init
 
 `init` 不覆盖已有配置。参考 [config.example.toml](config.example.toml) 编辑本机配置。
 
-### 本地模型
+### 桌面版 AI 接入
 
-1. 根据平台准备独立模型环境并下载模型。
-2. 配置 `[local].python` 为该环境解释器的绝对路径，`model_path` 为已下载的本地目录。
-3. 配置 `ffmpeg` 为可执行文件路径，或者将 FFmpeg 加入 PATH。
+「设置」里可选 Alma、Codex、DeepSeek Harness 或 Grok Bot，并分别编辑转写提示词和 AI 提示词。转写提示词默认来自 SoundNotes 转写轻校订 skill，作为识别上下文发送给千问 ASR。AI 提示词在交接时作为单独的用户指令提交。
 
-| 平台 | engine | 模型环境 |
-|---|---|---|
-| Windows + NVIDIA | `torch` | 官方 `qwen-asr==0.0.6`，安装匹配显卡驱动的 PyTorch CUDA 版本 |
-| Windows / Intel Mac CPU | `torch` | 官方 qwen-asr，CPU 推理，速度需实际评估 |
-| Apple Silicon Mac | `mlx` | 社区 `mlx-qwen3-asr`，模型应为该后端支持的本地模型目录 |
+Alma、Codex、DeepSeek Harness 使用本机的命令行入口。Alma 本地服务停用时，macOS 版 SoundNotes 会尝试在后台启动 Alma。选择 Grok Bot 时，请在设置中填写 Grok Bot 例行任务的地址（POST to）和密钥：从自己的 Grok Bot 例行任务中复制这两项。密钥保存在 macOS 钥匙串，请当密码保管，不要粘贴到聊天里。把转写稿交给 Grok Bot 后，SoundNotes 会把稿子和提示词发送到该例行任务，Grok Bot 在对话中按例行任务和提示词处理。SoundNotes 不会在本地整理稿子，也不会在这条路径上调用飞书 CLI。HTTP 200 只表示例行任务已开始，不表示整理已经完成。一般不用填写自定义接入程序路径；只有要改用自己的接入程序时，才在高级选项中填写可执行文件的绝对路径。
 
-模型按需加载，进程结束释放资源；不会安装常驻服务。中文 Windows 路径下的上游 DyNet 依赖可能无法加载，请使用英文路径的模型环境，或目录联接入口。模型本体可以保留在中文目录。
+结果页可打开 AI 生成的 Markdown 和已成功导入的飞书文档。编辑后的提示词在下一次对应任务使用。处理期间仍可查看原稿。
 
-Windows 的 CUDA 后端与 macOS 的 MLX 后端依赖各自平台的硬件和模型环境。请按对应平台的步骤配置，并先用短音频验证转写。
+### 千问 API
 
-### API 模式
-
-把 `mode` 改为 `api`，并在本机设置 `DASHSCOPE_API_KEY`。不要把 Key 放进配置文件、命令行参数或 GitHub。
+在桌面版设置中填写接口地址和 API Key。命令行从 `DASHSCOPE_API_KEY` 环境变量读取 Key。配置文件只保存接口地址和环境变量名。
 
 API 使用支持本地音频 Base64 的 `qwen3-asr-flash`，每段通过 HTTPS 发送；**它不是需要异步任务处理的 `qwen3-asr-flash-filetrans`**。这样不强制要求用户额外准备 OSS 公网文件链接。
 
@@ -175,7 +167,7 @@ soundnotes transcribe "/path/to/课堂视频.mp4"
 soundnotes transcribe "/path/to/课堂视频.mp4" --mode api
 ```
 
-未指定 `--mode` 时使用本机配置，默认本地。`doctor` 只检查路径、配置和 Key 是否存在，不加载模型、不发送收费请求。
+命令行默认使用千问 API。`doctor` 检查 FFmpeg 路径、接口设置和 API Key 是否存在。
 
 成功返回示例：
 
@@ -207,8 +199,8 @@ soundnotes transcribe "/path/to/课堂视频.mp4" --mode api
 - 不读 PPT、白板、画面或操作演示；老师没有说出的画面内容不会进入笔记。
 - 60 秒硬分段可能在边界处断句；未实现降噪、说话人分离或自动补全文字。
 - API 超时后是否已收费可能无法确定，因此不会自动重试；手动重跑失败段可能再次计费。
-- 不提供自动总结或自动飞书写入。当前助手阅读原文及生成笔记仍会消耗自身 token。
-- 本地模型和 FFmpeg 需另行安装，不随源码包分发。
+- 只有在结果页点击交接按钮才会开始 AI 处理。需要导入飞书时，使用本机已授权的飞书 CLI。
+- FFmpeg 需另行安装。
 
 ## 开发与 GitHub
 
@@ -217,8 +209,8 @@ python -m unittest discover -s tests -v
 python -m pip wheel . --no-deps
 ```
 
-仓库含 Windows/macOS 的 Python 3.11/3.12 单元测试 CI。测试不调用付费 API，也不下载模型；API 分支通过模拟响应验证请求格式、失败与断点流程。
+单元测试不调用付费 API，也不下载模型。测试覆盖请求格式、失败和断点恢复。
 
 发布源码时，请将运行数据目录、模型权重、密钥、音视频和转写导出保存在发布目录之外。代码采用 MIT 许可。Logo 和第三方运行库遵循各自的许可。
 
-参考：[Qwen 官方模型](https://github.com/QwenLM/Qwen3-ASR)、[千问 API](https://help.aliyun.com/zh/model-studio/qwen-asr-api-reference)、[Mac MLX 后端](https://github.com/moona3k/mlx-qwen3-asr)、[飞书 CLI](https://github.com/larksuite/cli)。
+参考：[Qwen 官方模型](https://github.com/QwenLM/Qwen3-ASR)、[千问 API](https://help.aliyun.com/zh/model-studio/qwen-asr-api-reference)、[飞书 CLI](https://github.com/larksuite/cli)。

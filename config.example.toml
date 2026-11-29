@@ -1,12 +1,7 @@
 # Do not put an API key in this file. Use the named environment variable.
-mode = "local"
+mode = "api"
 ffmpeg = "ffmpeg"
 chunk_seconds = 60
-
-[local]
-engine = "torch" # Apple Silicon can use "mlx"; Intel Mac can use torch CPU.
-python = "python"
-model_path = "/absolute/path/to/Qwen3-ASR-0.6B"
 
 [api]
 model = "qwen3-asr-flash"

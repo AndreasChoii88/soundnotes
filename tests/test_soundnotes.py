@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import io
 import json
@@ -6,14 +7,14 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 import urllib.error
+import wave
 
 from soundnotes.cli import init_config, main
-from soundnotes.core import SoundNotesError, api_chunk, check_backend, run_transcription, save_json
-from soundnotes.worker import main as worker_main
+from soundnotes.core import ApiRateLimit, SoundNotesError, api_chunk, check_backend, load_config, run_transcription, transcribe_api_chunks
 
 
 class SoundNotesTests(unittest.TestCase):
@@ -25,6 +26,13 @@ class SoundNotesTests(unittest.TestCase):
         self.source.write_bytes(b"video fixture")
         self.config = {"mode": "api", "ffmpeg": "ffmpeg", "chunk_seconds": 60,
                        "api": {"model": "qwen3-asr-flash", "url": "https://example.com/chat/completions", "key_env": "SOUNDNOTES_TEST_KEY"}}
+
+    def make_wav(self, path, frames=48000):
+        samples = b"\x11\x00" * frames
+        with wave.open(str(path), "wb") as audio:
+            audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            audio.writeframes(samples)
+        return samples
 
     def test_init_preserves_existing_config(self):
         init_config(self.root)
@@ -48,12 +56,14 @@ class SoundNotesTests(unittest.TestCase):
 
     def test_api_encodes_audio_and_does_not_expose_key(self):
         audio = self.root / "chunk.wav"
-        audio.write_bytes(b"audio bytes")
+        self.make_wav(audio)
         def opener(request, timeout):
             payload = json.loads(request.data)
             self.assertEqual(timeout, 180)
             self.assertEqual(request.get_header("Authorization"), "Bearer private-key")
-            self.assertTrue(payload["messages"][0]["content"][0]["input_audio"]["data"].startswith("data:audio/wav;base64,"))
+            encoded = payload["messages"][0]["content"][0]["input_audio"]["data"]
+            self.assertTrue(encoded.startswith("data:audio/wav;base64,"))
+            self.assertEqual(base64.b64decode(encoded.split(",", 1)[1]), audio.read_bytes())
             return io.BytesIO(json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": "课堂文字"}}]}).encode())
         with patch.dict(os.environ, {"SOUNDNOTES_TEST_KEY": "private-key"}):
             self.assertEqual(api_chunk(audio, self.config, opener), "课堂文字")
@@ -63,9 +73,44 @@ class SoundNotesTests(unittest.TestCase):
                 api_chunk(audio, self.config, failing)
             self.assertNotIn("private-key", str(caught.exception))
 
+    def test_api_pads_88_ms_tail_without_changing_source_audio(self):
+        tail = self.root / "chunk-000039.wav"
+        samples = self.make_wav(tail, frames=1403)
+        original = tail.read_bytes()
+
+        def opener(request, timeout):
+            body = json.loads(request.data)
+            encoded = body["messages"][0]["content"][0]["input_audio"]["data"]
+            with wave.open(io.BytesIO(base64.b64decode(encoded.split(",", 1)[1])), "rb") as audio:
+                self.assertEqual(audio.getnframes(), 32000)
+                self.assertEqual(audio.readframes(1403), samples)
+                self.assertEqual(audio.readframes(32000), bytes((32000 - 1403) * 2))
+            return io.BytesIO(b'{"choices":[{"message":{"content":""}}]}')
+
+        with patch.dict(os.environ, {"SOUNDNOTES_TEST_KEY": "private-key"}):
+            self.assertEqual(api_chunk(tail, self.config, opener), "")
+        self.assertEqual(tail.read_bytes(), original)
+
+    def test_api_sends_transcription_prompt_as_context(self):
+        audio = self.root / "chunk.wav"
+        self.make_wav(audio)
+        prompt = "第一行\n第二行"
+        self.config["workflow"] = {"asr_prompt": prompt}
+
+        def opener(request, timeout):
+            body = json.loads(request.data)
+            self.assertEqual(body["messages"][0], {
+                "role": "system", "content": [{"type": "text", "text": prompt}],
+            })
+            self.assertEqual(body["messages"][1]["content"][0]["type"], "input_audio")
+            return io.BytesIO(b'{"choices":[{"message":{"content":"transcribed"}}]}')
+
+        with patch.dict(os.environ, {"SOUNDNOTES_TEST_KEY": "private-key"}):
+            self.assertEqual(api_chunk(audio, self.config, opener), "transcribed")
+
     def test_truncated_api_response_not_accepted(self):
         audio = self.root / "chunk.wav"
-        audio.write_bytes(b"audio")
+        self.make_wav(audio)
         with patch.dict(os.environ, {"SOUNDNOTES_TEST_KEY": "key"}):
             with self.assertRaises(SoundNotesError):
                 api_chunk(audio, self.config, lambda *a, **k: io.BytesIO(b'{"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}'))
@@ -82,7 +127,7 @@ class SoundNotesTests(unittest.TestCase):
         calls = []
         def recognize(path, config):
             calls.append(path.name)
-            if len(calls) == 2:
+            if path.name == "chunk-000001.wav":
                 raise SoundNotesError("temporary API failure")
             return "中文课程知识"
         with patch.dict(os.environ, {"SOUNDNOTES_TEST_KEY": "private-key"}), patch("soundnotes.core.executable", return_value="ffmpeg"), patch("soundnotes.core.subprocess.run", side_effect=self.fake_ffmpeg):
@@ -104,20 +149,69 @@ class SoundNotesTests(unittest.TestCase):
                 self.assertEqual(repeated.call_count, 2)
                 self.assertFalse(forced["cached"])
 
-    def test_worker_failure_does_not_publish_complete_result(self):
-        self.config["mode"] = "local"
-        self.config["local"] = {"python": "python", "model_path": str(self.root), "engine": "torch"}
-        def process(command, **kwargs):
-            if command[0] == "ffmpeg":
-                return self.fake_ffmpeg(command, **kwargs)
-            return subprocess.CompletedProcess(command, 1)
-        with patch("soundnotes.core.executable", side_effect=lambda value: value), patch("soundnotes.core.subprocess.run", side_effect=process):
-            with self.assertRaises(SoundNotesError):
-                run_transcription(self.source, self.root, self.config)
-        result = next((self.root / "jobs").glob("*/result.json"))
-        self.assertEqual(json.loads(result.read_text())["status"], "incomplete")
-        self.assertFalse(result.with_name("transcript.txt").exists())
-        self.assertFalse(result.with_name(".lock").exists())
+    def test_api_runs_three_segments_concurrently_and_merges_in_source_order(self):
+        barrier = Barrier(3, timeout=3)
+
+        def prepare(command, **kwargs):
+            result = self.fake_ffmpeg(command, **kwargs)
+            Path(command[-1].replace("%06d", "000002")).write_bytes(b"wav")
+            return result
+
+        def recognize(path, config):
+            barrier.wait()
+            return path.stem
+
+        with (
+            patch.dict(os.environ, {"SOUNDNOTES_TEST_KEY": "key"}),
+            patch("soundnotes.core.executable", return_value="ffmpeg"),
+            patch("soundnotes.core.subprocess.run", side_effect=prepare),
+            patch("soundnotes.core.api_chunk", side_effect=recognize),
+        ):
+            result = run_transcription(self.source, self.root, self.config)
+
+        self.assertEqual(Path(result["text"]).read_text(encoding="utf-8").split(), [
+            "chunk-000000", "chunk-000001", "chunk-000002",
+        ])
+
+    def test_rate_limited_segment_retries_and_completed_segment_is_not_resent(self):
+        first = self.root / "chunk-000000.wav"
+        second = self.root / "chunk-000001.wav"
+        saved = self.root / "chunks"
+        saved.mkdir()
+
+        def recognize(path, config):
+            if path == first and recognize.first_attempt:
+                recognize.first_attempt = False
+                raise ApiRateLimit("0")
+            return path.stem
+
+        recognize.first_attempt = True
+        with (
+            patch("soundnotes.core.time.sleep"),
+            patch("soundnotes.core.api_chunk", side_effect=recognize) as api,
+        ):
+            transcribe_api_chunks([first, second], saved, self.config)
+
+        self.assertCountEqual([call.args[0] for call in api.call_args_list], [first, first, second])
+        self.assertEqual((saved / "chunk-000000.txt").read_text(), first.stem)
+        self.assertEqual((saved / "chunk-000001.txt").read_text(), second.stem)
+
+    def test_local_mode_is_rejected_and_legacy_config_defaults_to_api(self):
+        with self.assertRaisesRegex(SoundNotesError, "Only Qwen API"):
+            run_transcription(self.source, self.root, self.config, mode="local")
+        self.assertFalse((self.root / "jobs").exists())
+
+        init_config(self.root)
+        config_path = self.root / "config.toml"
+        original = config_path.read_text()
+        legacy = original.replace('mode = "api"', 'mode = "local"') + '\n[local]\nengine = "mlx"\n'
+        config_path.write_text(legacy)
+        self.assertEqual(load_config(self.root)["mode"], "api")
+        self.assertEqual(load_config(self.root)["api"], self.config["api"] | {
+            "url": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+            "key_env": "DASHSCOPE_API_KEY",
+        })
+        self.assertEqual(config_path.read_text(), legacy)
 
     def test_cli_failure_returns_nonzero_json(self):
         output = io.StringIO()
@@ -138,28 +232,6 @@ class SoundNotesTests(unittest.TestCase):
             with self.assertRaises(SoundNotesError):
                 run_transcription(self.source, self.root, self.config)
             process.assert_not_called()
-
-    def test_mlx_adapter_offline_and_completed_chunks_skipped(self):
-        audio = self.root / "audio"
-        texts = self.root / "chunks"
-        audio.mkdir()
-        texts.mkdir()
-        (audio / "chunk-000000.wav").write_bytes(b"fixture")
-        request = self.root / "worker.json"
-        save_json(request, {"engine": "mlx", "model_path": str(self.root), "audio_dir": str(audio),
-                            "text_dir": str(texts), "cache_dir": str(self.root / "cache")})
-        from unittest.mock import Mock
-        session = Mock()
-        session.transcribe.return_value = SimpleNamespace(text="Mac 中文转写")
-        factory = Mock(return_value=session)
-        with patch.dict(sys.modules, {"mlx_qwen3_asr": SimpleNamespace(Session=factory)}), patch.object(sys, "argv", ["worker", str(request)]), patch.dict(os.environ):
-            worker_main()
-            self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
-            worker_main()
-        factory.assert_called_once_with(model=str(self.root))
-        self.assertEqual(session.transcribe.call_count, 1)
-        self.assertEqual((texts / "chunk-000000.txt").read_text(encoding="utf-8"), "Mac 中文转写")
-
 
 if __name__ == "__main__":
     unittest.main()

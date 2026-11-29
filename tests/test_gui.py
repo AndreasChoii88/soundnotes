@@ -38,7 +38,7 @@ class DesktopTests(unittest.TestCase):
         self.api._window = Mock()
         self.api._window.create_file_dialog.return_value = (str(self.home),)
         with patch.dict("sys.modules", {"webview": fake}):
-            self.assertEqual(self.api.choose_setting("model_path"), str(self.home))
+            self.assertEqual(self.api.choose_setting("ffmpeg"), str(self.home))
             with self.assertRaises(SoundNotesError):
                 self.api.choose_setting("key")
     def setUp(self):
@@ -64,6 +64,69 @@ class DesktopTests(unittest.TestCase):
         self.assertIn('<script>', state["text"])
         self.assertNotIn("key", state)
 
+    def test_workflow_settings_are_separate_and_persist_verbatim(self):
+        defaults = self.api.get_settings()
+        self.assertEqual(defaults["ai_prompt"], "分层梳理笔记，分别输出markdown格式和导入飞书文档")
+        self.assertIn("SoundNotes 转写轻校订", defaults["asr_prompt"])
+        values = {"ffmpeg": "ffmpeg", "url": defaults["url"], "agent": "dsh",
+                  "asr_prompt": " 第一行\n第二行 ", "ai_prompt": " 写成 Markdown\n "}
+        with patch("soundnotes.gui.executable"), patch("soundnotes.gui.check_backend"):
+            self.api.save_settings(values)
+        new = DesktopApi(self.home).get_settings()
+        self.assertEqual({key: new[key] for key in ("agent", "asr_prompt", "ai_prompt")},
+                         {key: values[key] for key in ("agent", "asr_prompt", "ai_prompt")})
+
+    def test_handoff_sends_ai_prompt_and_does_not_duplicate_completed_run(self):
+        with (patch("soundnotes.gui.agent_command", return_value=["alma"]),
+              patch("soundnotes.gui.threading.Thread") as worker,
+              patch("soundnotes.gui.process_notes", return_value={"status": "complete", "agent": "alma",
+                                                                 "feishu_url": "https://test.feishu.cn/docx/example"}) as run):
+            self.api.start_agent(self.job.name)
+            self.assertEqual(self.api._agent_result(self.job.name)["status"], "running")
+            with self.assertRaisesRegex(SoundNotesError, "Wait"):
+                self.api.delete_job(self.job.name)
+            task = worker.call_args.kwargs
+            task["target"](*task["args"])
+            self.assertEqual(run.call_args.args[2], "分层梳理笔记，分别输出markdown格式和导入飞书文档")
+            self.assertEqual(run.call_args.args[3], self.job)
+            self.api.start_agent(self.job.name)
+            worker.assert_called_once()
+
+    def test_interrupted_history_is_not_shown_as_processing(self):
+        manifest = self.job / "result.json"
+        record = json.loads(manifest.read_text())
+        record.update(status="transcribing", pid=4321)
+        save_json(manifest, record)
+        lock = self.job / ".lock"
+        lock.touch()
+        os.utime(lock, (10, 10))
+        with (patch("soundnotes.gui.sys.platform", "darwin"),
+              patch("soundnotes.gui.os.kill", side_effect=ProcessLookupError)):
+            self.assertEqual(self.api._records()[0]["status"], "incomplete")
+        self.assertEqual(json.loads(manifest.read_text())["status"], "transcribing")
+
+    def test_delete_permanently_removes_job_and_preserves_source(self):
+        state = self.api.delete_job(self.job.name)
+
+        self.assertEqual(state["history"], [])
+        self.assertIsNone(state["job_id"])
+        self.assertEqual(self.video.read_bytes(), b"fixture")
+        self.assertEqual(list(self.job.parent.iterdir()), [])
+        self.assertFalse((self.home / "trash").exists())
+
+    def test_delete_rejects_active_job_and_restores_job_on_failure(self):
+        with patch("soundnotes.gui.shutil.rmtree", side_effect=OSError("Cannot delete")) as remove:
+            lock = self.job / ".lock"
+            lock.touch()
+            with self.assertRaisesRegex(SoundNotesError, "still being processed"):
+                self.api.delete_job(self.job.name)
+            remove.assert_not_called()
+            lock.unlink()
+            with self.assertRaisesRegex(OSError, "Cannot delete"):
+                self.api.delete_job(self.job.name)
+        self.assertTrue((self.job / "transcript.txt").is_file())
+        self.assertFalse(lock.exists())
+
     def test_job_path_traversal_and_executable_open_rejected(self):
         with self.assertRaises(SoundNotesError):
             self.api.select_job("../../outside")
@@ -73,6 +136,53 @@ class DesktopTests(unittest.TestCase):
         with self.assertRaises(SoundNotesError):
             self.api.open_item("video")
 
+    def test_audio_picker_selects_audio_and_limits_the_native_dialog(self):
+        audio = self.home / "课堂录音.M4A"
+        audio.write_bytes(b"fixture")
+        self.api._window = Mock()
+        self.api._window.create_file_dialog.return_value = (str(audio),)
+        webview = SimpleNamespace(FileDialog=SimpleNamespace(OPEN=1))
+
+        with (
+            patch.dict("sys.modules", {"webview": webview}),
+            patch("soundnotes.gui.executable", side_effect=SoundNotesError("fixture")),
+        ):
+            state = self.api.choose_file("audio")
+
+        filters = self.api._window.create_file_dialog.call_args.kwargs["file_types"]
+        self.assertIn("*.m4a", filters[0])
+        self.assertNotIn("*.mov", filters[0])
+        self.assertEqual(state["source"], str(audio))
+        self.assertEqual(state["preview"]["kind"], "audio")
+        self.assertTrue(state["preview"]["exists"])
+        self.assertIsNone(state["job_id"])
+
+    def test_batch_import_processes_in_order_and_retries_only_failed_files(self):
+        audio = self.home / "第二段.m4a"
+        audio.write_bytes(b"fixture")
+        self.api._window = Mock()
+        self.api._window.create_file_dialog.return_value = (str(self.video), str(audio), str(audio))
+        webview = SimpleNamespace(FileDialog=SimpleNamespace(OPEN=1))
+
+        with (
+            patch.dict("sys.modules", {"webview": webview}),
+            patch.object(DesktopApi, "_preview", return_value={}),
+            patch("soundnotes.gui.check_backend"),
+            patch("soundnotes.gui.threading.Thread") as worker,
+            patch.object(self.api, "_transcribe", side_effect=[SoundNotesError("failed"), self.job.name, self.job.name]) as transcribe,
+        ):
+            state = self.api.choose_file()
+            self.assertTrue(self.api._window.create_file_dialog.call_args.kwargs["allow_multiple"])
+            self.assertEqual([item["name"] for item in state["batch"]], [self.video.name, audio.name])
+            for expected in (["failed", "complete"], ["complete", "complete"]):
+                self.api.start("api", force=True)
+                task = worker.call_args.kwargs
+                task["target"](*task["args"])
+                self.assertEqual([item["status"] for item in self.api.get_state()["batch"]], expected)
+            self.assertEqual([call.args[0] for call in transcribe.call_args_list],
+                             [str(self.video), str(audio), str(self.video)])
+            self.assertTrue(all(not call.args[2] for call in transcribe.call_args_list))
+
     def test_busy_prevents_second_task_and_history_change(self):
         self.api._busy = True
         with self.assertRaises(SoundNotesError):
@@ -80,20 +190,92 @@ class DesktopTests(unittest.TestCase):
         with self.assertRaises(SoundNotesError):
             self.api.select_file(str(self.video))
 
-    def test_session_key_not_persisted_and_failed_settings_roll_back(self):
-        values = {"mode": "api", "engine": "torch", "python": "python", "model_path": str(self.home),
-                  "ffmpeg": "ffmpeg", "url": "https://example.com/chat/completions", "key": "test-session-only-secret"}
-        with patch.dict(os.environ), patch("soundnotes.gui.executable", return_value="ffmpeg"):
-            result = self.api.save_settings(values)
-            self.assertTrue(result["session_key"])
-            self.assertNotIn(values["key"], (self.home / "config.toml").read_text(encoding="utf-8"))
-            self.assertEqual(os.environ["DASHSCOPE_API_KEY"], values["key"])
-            before = (self.home / "config.toml").read_bytes()
-            values.update(url="http://example.com", key="replacement")
+    def test_progress_identifies_the_active_job_before_it_is_selected_in_history(self):
+        self.api._job = None
+        self.api._busy = True
+        self.api._process = SimpleNamespace(pid=4321)
+        record = json.loads((self.job / "result.json").read_text())
+        record.update(status="transcribing", pid=4321, chunk_count=5)
+        save_json(self.job / "result.json", record)
+        chunks = self.job / "chunks"
+        chunks.mkdir()
+        (chunks / "chunk-000000.txt").write_text("第一段", encoding="utf-8")
+
+        with patch.object(self.api, "_preview", return_value={}):
+            state = self.api.get_state()
+
+        self.assertIsNone(state["job_id"])
+        self.assertEqual(state["progress"], {
+            "job_id": self.job.name, "done": 1, "total": 5, "stage": "transcribing",
+        })
+
+    def test_merged_batch_creates_ordered_downloadable_transcript_and_history_record(self):
+        audio = self.home / "第二段 [录音].m4a"
+        audio.write_bytes(b"fixture")
+        second = self.home / "jobs" / ("c" * 24 + "-" + "d" * 12)
+        second.mkdir()
+        save_json(second / "result.json", {"source": str(audio), "status": "complete", "chunk_count": 2})
+        (second / "transcript.txt").write_text("第二段正文", encoding="utf-8")
+
+        with (
+            patch.object(DesktopApi, "_preview", return_value={}),
+            patch("soundnotes.gui.check_backend"),
+            patch("soundnotes.gui.threading.Thread") as worker,
+            patch.object(self.api, "_transcribe", side_effect=[self.job.name, second.name]) as process,
+        ):
+            self.api.select_files([str(self.video), str(audio)])
+            self.api.start("api", output="merge")
+            task = worker.call_args.kwargs
+            task["target"](*task["args"])
+            state = self.api.get_state()
+            self.assertTrue(state["record"]["merged"])
+            self.assertEqual(state["record"]["sources"], [str(self.video), str(audio)])
+            self.assertEqual(state["record"]["chunk_count"], 3)
+            self.assertEqual(process.call_count, 2)
+            self.assertLess(state["text"].index(self.video.name), state["text"].index(audio.name))
+            self.assertIn("第二段正文", Path(state["transcript"]).read_text(encoding="utf-8"))
+            self.assertEqual(self.api.select_job(state["job_id"])["text"], state["text"])
             with self.assertRaises(SoundNotesError):
-                self.api.save_settings(values)
+                self.api.start("api", force=True)
+
+    def test_keychain_restores_key_without_saving_plaintext_and_binds_it_to_endpoint(self):
+        values = {"ffmpeg": "ffmpeg", "url": "https://example.com/chat/completions", "key": "test-session-only-secret"}
+        saved = {}
+
+        def save_key(home, endpoint, key):
+            saved[home, endpoint] = key
+
+        def read_key(home, endpoint):
+            return saved.get((home, endpoint), "")
+
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("soundnotes.gui.sys.platform", "darwin"),
+            patch("soundnotes.gui.executable", return_value="ffmpeg"),
+            patch("soundnotes.gui._save_keychain", side_effect=save_key) as write,
+            patch("soundnotes.gui._read_keychain", side_effect=read_key),
+            patch.object(DesktopApi, "_preview", return_value={}),
+        ):
+            expected_key, endpoint = values["key"], values["url"]
+            result = self.api.save_settings(values)
+            self.assertTrue(result["keychain_saved"])
+            self.assertNotIn(expected_key, (self.home / "config.toml").read_text(encoding="utf-8"))
+            self.assertNotIn("DASHSCOPE_API_KEY", os.environ)
+
+            reopened = DesktopApi(self.home)
+            self.assertTrue(reopened.get_settings()["api_ready"])
+            reopened.check_environment()
+            before = (self.home / "config.toml").read_bytes()
+            with self.assertRaises(SoundNotesError):
+                reopened.save_settings(dict(values, url="https://other.example.com", key=""))
+            with self.assertRaises(SoundNotesError):
+                reopened.save_settings(dict(values, url="http://example.com", key="replacement"))
+            write.side_effect = SoundNotesError("Keychain unavailable")
+            with self.assertRaisesRegex(SoundNotesError, "Keychain unavailable"):
+                reopened.save_settings(dict(values, key="replacement"))
             self.assertEqual(before, (self.home / "config.toml").read_bytes())
-            self.assertEqual(os.environ["DASHSCOPE_API_KEY"], "test-session-only-secret")
+            self.assertEqual(reopened._key_for(load_config(self.home)), expected_key)
+            self.assertEqual(saved[self.home, endpoint], expected_key)
 
     def test_export_restricts_destination_extension(self):
         fake = SimpleNamespace(FileDialog=SimpleNamespace(SAVE=1))
@@ -104,6 +286,82 @@ class DesktopTests(unittest.TestCase):
             with self.assertRaises(SoundNotesError):
                 self.api.export_text("txt")
         self.assertFalse(destination.exists())
+
+    def test_grok_webhook_settings_persist_url_and_keep_keychain_token(self):
+        fake_url = "https://example.test/automations/webhook/test"
+        fake_token = "test-webhook-token"
+        saved = {}
+
+        def save_key(home, endpoint, key):
+            saved[home, endpoint] = key
+
+        def read_key(home, endpoint):
+            return saved.get((home, endpoint), "")
+
+        values = {
+            "ffmpeg": "ffmpeg",
+            "url": self.api.get_settings()["url"],
+            "agent": "grok",
+            "grok_webhook_url": "  " + fake_url + "  ",
+            "grok_webhook_key": "Authorization: Bearer " + fake_token,
+        }
+        with (
+            patch("soundnotes.gui.sys.platform", "darwin"),
+            patch("soundnotes.gui.executable", return_value="ffmpeg"),
+            patch("soundnotes.gui.check_backend"),
+            patch("soundnotes.gui._save_keychain", side_effect=save_key),
+            patch("soundnotes.gui._read_keychain", side_effect=read_key),
+            patch.object(DesktopApi, "_preview", return_value={}),
+        ):
+            first = self.api.save_settings(values)
+            self.assertTrue(first["grok_webhook_configured"])
+            settings = self.api.get_settings()
+            self.assertEqual(settings["grok_webhook_url"], fake_url)
+            self.assertTrue(settings["grok_webhook_configured"])
+            self.assertNotIn("grok_webhook_key", settings)
+            self.assertNotIn(fake_token, [value for value in settings.values() if isinstance(value, str)])
+            config_text = (self.home / "config.toml").read_text(encoding="utf-8")
+            self.assertIn(fake_url, config_text)
+            self.assertNotIn(fake_token, config_text)
+
+            again = self.api.save_settings({
+                "ffmpeg": "ffmpeg",
+                "url": values["url"],
+                "agent": "grok",
+                "asr_prompt": settings["asr_prompt"],
+                "ai_prompt": settings["ai_prompt"],
+                "grok_path": "",
+                "grok_webhook_url": fake_url,
+                "grok_webhook_key": "",
+            })
+            self.assertTrue(again["grok_webhook_configured"])
+            self.assertEqual(saved[self.home, "soundnotes-grok-webhook"], fake_token)
+            self.assertEqual(DesktopApi(self.home).get_settings()["grok_webhook_url"], fake_url)
+
+    def test_grok_handoff_injects_webhook_env_without_exposing_the_key(self):
+        fake_url = "https://example.test/automations/webhook/test"
+        fake_token = "test-webhook-token"
+        saved = {(self.home, "soundnotes-grok-webhook"): fake_token}
+        with (self.home / "config.toml").open("a", encoding="utf-8") as stream:
+            stream.write("\n[workflow]\n")
+            stream.write('agent = "grok"\n')
+            stream.write('grok_webhook_url = "%s"\n' % fake_url)
+
+        with (
+            patch("soundnotes.gui.sys.platform", "darwin"),
+            patch("soundnotes.gui._read_keychain", side_effect=lambda home, endpoint: saved.get((home, endpoint), "")),
+            patch("soundnotes.gui.threading.Thread") as worker,
+            patch("soundnotes.gui.process_notes", return_value={"status": "complete", "agent": "grok"}),
+            patch.object(DesktopApi, "_preview", return_value={}),
+        ):
+            settings = self.api.get_settings()
+            self.assertTrue(settings["grok_webhook_configured"])
+            self.assertNotIn(fake_token, json.dumps(settings, ensure_ascii=False))
+            self.api.start_agent(self.job.name)
+            task = worker.call_args.kwargs
+            environment = task["args"][6]
+            self.assertEqual(environment["SOUNDNOTES_GROK_WEBHOOK_URL"], fake_url)
+            self.assertEqual(environment["SOUNDNOTES_GROK_WEBHOOK_TOKEN"], fake_token)
 
 
 if __name__ == "__main__":
