@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "soundnotes-cli"
 version = "0.5.1"
-description = "Qwen API transcription for agent-powered classroom notes"
+description = "Audio and video transcription with Qwen API and AI workflows"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"

@@ -2,6 +2,10 @@
 mode = "api"
 ffmpeg = "ffmpeg"
 chunk_seconds = 60
+# Optional upload speed settings; the built-in defaults remain WAV and 3 workers.
+# audio_codec = "opus"
+# opus_bitrate = 32
+# api_workers = 6
 
 [api]
 model = "qwen3-asr-flash"

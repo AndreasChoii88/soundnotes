@@ -76,6 +76,19 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual({key: new[key] for key in ("agent", "asr_prompt", "ai_prompt")},
                          {key: values[key] for key in ("agent", "asr_prompt", "ai_prompt")})
 
+    def test_saving_settings_preserves_audio_speed_configuration(self):
+        path = self.home / "config.toml"
+        text = path.read_text(encoding="utf-8")
+        path.write_text(text.replace("chunk_seconds = 60", "chunk_seconds = 60\naudio_codec = \"opus\"\nopus_bitrate = 32\napi_workers = 6"),
+                        encoding="utf-8")
+        settings = self.api.get_settings()
+        with patch("soundnotes.gui.executable"), patch("soundnotes.gui.check_backend"):
+            self.api.save_settings({"ffmpeg": settings["ffmpeg"], "url": settings["url"]})
+        saved = load_config(self.home)
+        self.assertEqual(saved["audio_codec"], "opus")
+        self.assertEqual(saved["opus_bitrate"], 32)
+        self.assertEqual(saved["api_workers"], 6)
+
     def test_handoff_sends_ai_prompt_and_does_not_duplicate_completed_run(self):
         with (patch("soundnotes.gui.agent_command", return_value=["alma"]),
               patch("soundnotes.gui.threading.Thread") as worker,
@@ -208,6 +221,119 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(state["progress"], {
             "job_id": self.job.name, "done": 1, "total": 5, "stage": "transcribing",
         })
+
+    def test_incomplete_error_and_saved_chunk_progress_survive_restart(self):
+        record = json.loads((self.job / "result.json").read_text())
+        record.update(status="incomplete", error="网络连接中断，已完成分段已保留。", chunk_count=5)
+        save_json(self.job / "result.json", record)
+        chunks = self.job / "chunks"
+        chunks.mkdir()
+        (chunks / "chunk-000000.txt").write_text("saved", encoding="utf-8")
+
+        with patch.object(DesktopApi, "_preview", return_value={}):
+            restarted = DesktopApi(self.home)
+            state = restarted.get_state()
+
+        self.assertEqual(state["error"], record["error"])
+        self.assertEqual(state["progress"], {
+            "job_id": self.job.name, "done": 1, "total": 5, "stage": "incomplete",
+        })
+        restarted._busy = True
+        with patch.object(restarted, "_preview", return_value={}):
+            self.assertEqual(restarted.get_state()["error"], "")
+
+    def test_retry_progress_keeps_completed_count_without_showing_stale_error(self):
+        self.api._busy = True
+        self.api._process = SimpleNamespace(pid=4321)
+        retry = {"chunk": "chunk-000001", "attempt": 1, "max_retries": 2,
+                 "delay": 2, "reason": "网络连接中断"}
+        record = json.loads((self.job / "result.json").read_text())
+        record.update(status="transcribing", pid=4321, chunk_count=5,
+                      error="previous failure", retry=retry)
+        save_json(self.job / "result.json", record)
+        chunks = self.job / "chunks"
+        chunks.mkdir()
+        (chunks / "chunk-000000.txt").write_text("saved", encoding="utf-8")
+
+        with patch.object(self.api, "_preview", return_value={}):
+            state = self.api.get_state()
+
+        self.assertEqual(state["error"], "")
+        self.assertEqual(state["progress"], {
+            "job_id": self.job.name, "done": 1, "total": 5, "stage": "transcribing", "retry": retry,
+        })
+        record.pop("retry")
+        save_json(self.job / "result.json", record)
+        with patch.object(self.api, "_preview", return_value={}):
+            self.assertNotIn("retry", self.api.get_state()["progress"])
+
+    def test_first_and_batch_failures_select_exact_worker_record_and_preserve_progress(self):
+        chunks = self.job / "chunks"
+        chunks.mkdir()
+        (chunks / "chunk-000000.txt").write_text("saved", encoding="utf-8")
+        other = self.home / "jobs" / ("c" * 24 + "-" + "d" * 12)
+        other.mkdir()
+        save_json(other / "result.json", {
+            "source": str(self.video), "status": "incomplete", "started_at": 1001, "pid": 9999,
+        })
+
+        for is_batch, output in ((False, b'{"ok":false,"error":"network error"}'), (True, b'invalid JSON')):
+            with self.subTest(is_batch=is_batch):
+                self.api._job = None
+                self.api._busy = True
+                item = {"source": str(self.video), "name": self.video.name, "status": "pending", "error": ""}
+                self.api._batch = [item] if is_batch else []
+                process = Mock(pid=4321, returncode=1)
+
+                def communicate():
+                    save_json(self.job / "result.json", {
+                        "source": str(self.video), "status": "incomplete", "pid": 4321,
+                        "started_at": 1000, "chunk_count": 5, "error": "saved failure",
+                    })
+                    return output, None
+
+                process.communicate.side_effect = communicate
+                with (patch("soundnotes.gui.time.time", return_value=1000),
+                      patch("soundnotes.gui.subprocess.Popen", return_value=process),
+                      patch.object(self.api, "_preview", return_value={})):
+                    self.api._run(str(self.video), "api", False, {}, [item] if is_batch else [], False, is_batch)
+                    state = self.api.get_state()
+
+                self.assertEqual(state["job_id"], self.job.name)
+                self.assertEqual(state["progress"]["done"], 1)
+                self.assertEqual(state["progress"]["total"], 5)
+                self.assertTrue(state["error"])
+                self.assertFalse(state["busy"])
+                if is_batch:
+                    self.assertEqual(state["batch"][0]["job_id"], self.job.name)
+                    self.assertEqual(state["batch"][0]["status"], "failed")
+
+    def test_failure_does_not_select_old_job_with_reused_worker_pid(self):
+        save_json(self.job / "result.json", {
+            "source": str(self.video), "status": "incomplete", "started_at": 999, "pid": 4321,
+        })
+        self.api._job = None
+        process = Mock(pid=4321, returncode=1)
+        process.communicate.return_value = (b'{"ok":false,"error":"failure"}', None)
+        with (patch("soundnotes.gui.time.time", return_value=1000),
+              patch("soundnotes.gui.subprocess.Popen", return_value=process)):
+            with self.assertRaises(SoundNotesError):
+                self.api._transcribe(str(self.video), "api", False, {})
+        self.assertIsNone(self.api._job)
+
+    def test_legacy_incomplete_record_without_error_still_reports_saved_progress(self):
+        save_json(self.job / "result.json", {
+            "source": str(self.video), "status": "incomplete", "chunk_count": 5,
+        })
+        chunks = self.job / "chunks"
+        chunks.mkdir()
+        (chunks / "chunk-000000.txt").write_text("saved", encoding="utf-8")
+        with patch.object(self.api, "_preview", return_value={}):
+            state = self.api.select_job(self.job.name)
+        self.assertEqual(state["error"], "")
+        self.assertEqual(state["record"]["status"], "incomplete")
+        self.assertEqual(state["progress"]["done"], 1)
+        self.assertEqual(state["progress"]["total"], 5)
 
     def test_merged_batch_creates_ordered_downloadable_transcript_and_history_record(self):
         audio = self.home / "第二段 [录音].m4a"

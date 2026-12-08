@@ -189,6 +189,12 @@ class DesktopApi:
             except (OSError, ValueError):
                 pass
         progress = {"job_id": None, "done": 0, "total": 0, "stage": "preparing"}
+        if not busy and record.get("status") == "incomplete":
+            if not error and isinstance(record.get("error"), str):
+                error = record["error"]
+            progress = {"job_id": job_id,
+                        "done": len(list((self._job_dir(job_id) / "chunks").glob("chunk-*.txt"))),
+                        "total": record.get("chunk_count", 0), "stage": "incomplete"}
         if busy and process:
             for item in records:
                 directory = self._job_dir(item["id"])
@@ -198,6 +204,8 @@ class DesktopApi:
                         progress = {"job_id": item["id"],
                                     "done": len(list((directory / "chunks").glob("chunk-*.txt"))),
                                     "total": status.get("chunk_count", 0), "stage": status["status"]}
+                        if isinstance(status.get("retry"), dict):
+                            progress["retry"] = status["retry"]
                         break
                 except (OSError, ValueError):
                     pass
@@ -452,17 +460,35 @@ class DesktopApi:
             with self._lock:
                 if self._closing_requested:
                     return None
+                process_started_at = int(time.time())
                 process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log, env=environment,
                           creationflags=HIDDEN | subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
                           start_new_session=sys.platform != "win32")
                 self._process = process
             output, _ = process.communicate()
         try:
-            result = json.loads(output.decode("utf-8"))
-        except (UnicodeError, ValueError):
-            raise SoundNotesError("Transcription process ended without a result. Check the log and retry.") from None
-        if process.returncode or not result.get("ok"):
-            raise SoundNotesError(result.get("error", "Transcription failed. Check the log and retry."))
+            try:
+                result = json.loads(output.decode("utf-8"))
+                if not isinstance(result, dict):
+                    raise ValueError()
+            except (UnicodeError, ValueError):
+                raise SoundNotesError("Transcription process ended without a result. Check the log and retry.") from None
+            if process.returncode or not result.get("ok"):
+                raise SoundNotesError(result.get("error", "Transcription failed. Check the log and retry."))
+        except SoundNotesError:
+            # A failed first run has no returned job ID. Recover only this worker's
+            # record; matching the source alone could select an older run.
+            with self._lock:
+                for item in self._records():
+                    try:
+                        record = json.loads((self._job_dir(item["id"]) / "result.json").read_text(encoding="utf-8"))
+                        if (record.get("pid") == process.pid and record.get("source") == source
+                                and record.get("started_at", 0) >= process_started_at):
+                            self._job = item["id"]
+                            break
+                    except (OSError, ValueError, TypeError):
+                        continue
+            raise
         return Path(result["result"]).parent.name
 
     def _merge_batch(self, mode, started_at):
@@ -520,6 +546,8 @@ class DesktopApi:
                         self._error = str(error)
                         if item is not None:
                             item.update(status="failed", error=self._error)
+                            if self._job is not None:
+                                item["job_id"] = self._job
                 finally:
                     with self._lock:
                         self._process = None
@@ -583,6 +611,9 @@ class DesktopApi:
             old_api = old.get("api", {})
             key_env = old_api.get("key_env", "DASHSCOPE_API_KEY")
             config = {"mode": "api", "ffmpeg": str(values.get("ffmpeg", "")), "chunk_seconds": old.get("chunk_seconds", 60),
+                      "audio_codec": old.get("audio_codec", "wav"),
+                      "opus_bitrate": old.get("opus_bitrate", 32),
+                      "api_workers": old.get("api_workers", 3),
                       "api": {"model": old_api.get("model", "qwen3-asr-flash"),
                               "url": str(values.get("url", "")), "key_env": key_env}}
             previous_workflow = old["workflow"]
@@ -606,7 +637,10 @@ class DesktopApi:
                 check_backend(config, "api", environment)
             quote = lambda value: json.dumps(value, ensure_ascii=False)
             lines = ['mode = "api"', f'ffmpeg = {quote(config["ffmpeg"])}',
-                     f'chunk_seconds = {config["chunk_seconds"]}', "", "[api]"]
+                     f'chunk_seconds = {config["chunk_seconds"]}',
+                     f'audio_codec = {quote(config["audio_codec"])}',
+                     f'opus_bitrate = {config["opus_bitrate"]}',
+                     f'api_workers = {config["api_workers"]}', "", "[api]"]
             lines.extend(f"{name} = {quote(value)}" for name, value in config["api"].items())
             lines.extend(["", "[workflow]"])
             lines.extend(f"{name} = {quote(value)}" for name, value in workflow.items())

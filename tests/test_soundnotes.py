@@ -91,6 +91,20 @@ class SoundNotesTests(unittest.TestCase):
             self.assertEqual(api_chunk(tail, self.config, opener), "")
         self.assertEqual(tail.read_bytes(), original)
 
+    def test_api_sends_opus_with_ogg_mime(self):
+        audio = self.root / "chunk-000000.ogg"
+        audio.write_bytes(b"OggS synthetic encoded audio")
+
+        def opener(request, timeout):
+            body = json.loads(request.data)
+            encoded = body["messages"][0]["content"][0]["input_audio"]["data"]
+            self.assertTrue(encoded.startswith("data:audio/ogg;base64,"))
+            self.assertEqual(base64.b64decode(encoded.split(",", 1)[1]), audio.read_bytes())
+            return io.BytesIO(b'{"choices":[{"message":{"content":"recognized"}}]}')
+
+        with patch.dict(os.environ, {"SOUNDNOTES_TEST_KEY": "private-key"}):
+            self.assertEqual(api_chunk(audio, self.config, opener), "recognized")
+
     def test_api_sends_transcription_prompt_as_context(self):
         audio = self.root / "chunk.wav"
         self.make_wav(audio)
@@ -173,6 +187,54 @@ class SoundNotesTests(unittest.TestCase):
             "chunk-000000", "chunk-000001", "chunk-000002",
         ])
 
+    def test_opus_short_tail_uses_padded_wav_and_cache_tracks_bitrate_not_workers(self):
+        self.config.update(audio_codec="opus", opus_bitrate=32, api_workers=6)
+        commands = []
+
+        def prepare(command, **kwargs):
+            commands.append(command)
+            if "segment" in command:
+                for index in range(2):
+                    Path(command[-1].replace("%06d", f"{index:06d}")).write_bytes(b"OggS")
+            else:
+                self.make_wav(Path(command[-1]), frames=1403)
+            return subprocess.CompletedProcess(command, 0)
+
+        with (
+            patch.dict(os.environ, {"SOUNDNOTES_TEST_KEY": "key"}),
+            patch("soundnotes.core.executable", return_value="ffmpeg"),
+            patch("soundnotes.core.subprocess.run", side_effect=prepare),
+            patch("soundnotes.core.api_chunk", side_effect=lambda path, config: path.stem) as api,
+        ):
+            first = run_transcription(self.source, self.root, self.config)
+            self.assertFalse(first["cached"])
+            self.assertCountEqual([call.args[0].suffix for call in api.call_args_list], [".ogg", ".wav"])
+            self.assertIn("-compression_level", commands[0])
+            self.assertEqual(commands[0][commands[0].index("-b:a") + 1], "32k")
+            self.assertEqual(Path(first["text"]).read_text(), "chunk-000000\n\nchunk-000001\n")
+            self.config["api_workers"] = 1
+            self.assertTrue(run_transcription(self.source, self.root, self.config)["cached"])
+            self.config["opus_bitrate"] = 48
+            second = run_transcription(self.source, self.root, self.config)
+            self.assertFalse(second["cached"])
+            self.assertEqual(api.call_count, 4)
+            self.assertNotEqual(first["result"], second["result"])
+
+    def test_configured_api_workers_are_used(self):
+        self.config["api_workers"] = 6
+        chunks = [self.root / f"chunk-{index:06d}.wav" for index in range(6)]
+        saved = self.root / "chunks"
+        saved.mkdir()
+        barrier = Barrier(6, timeout=5)
+
+        def recognize(path, config):
+            barrier.wait()
+            return path.stem
+
+        with patch("soundnotes.core.api_chunk", side_effect=recognize):
+            transcribe_api_chunks(chunks, saved, self.config)
+        self.assertEqual(len(list(saved.glob("*.txt"))), 6)
+
     def test_rate_limited_segment_retries_and_completed_segment_is_not_resent(self):
         first = self.root / "chunk-000000.wav"
         second = self.root / "chunk-000001.wav"
@@ -232,6 +294,19 @@ class SoundNotesTests(unittest.TestCase):
             with self.assertRaises(SoundNotesError):
                 run_transcription(self.source, self.root, self.config)
             process.assert_not_called()
+
+    def test_invalid_audio_settings_prevent_paid_work(self):
+        for setting, value in (("audio_codec", "mp3"), ("opus_bitrate", 0),
+                               ("opus_bitrate", True), ("api_workers", 0),
+                               ("api_workers", 13)):
+            with self.subTest(setting=setting, value=value):
+                config = self.config | {setting: value}
+                with patch("soundnotes.core.executable", return_value="ffmpeg"), \
+                        patch("soundnotes.core.subprocess.run") as process:
+                    with self.assertRaises(SoundNotesError):
+                        run_transcription(self.source, self.root, config)
+                    process.assert_not_called()
+                self.assertFalse((self.root / "jobs").exists())
 
 if __name__ == "__main__":
     unittest.main()
