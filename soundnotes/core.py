@@ -95,7 +95,8 @@ def load_config(home):
         bundled_skill = Path(__file__).with_name("ui") / "transcription-skill.md"
         skill = installed_skill if installed_skill.is_file() else bundled_skill
         workflow["asr_prompt"] = skill.read_text(encoding="utf-8") if skill.is_file() else ""
-    config["mode"] = "api"  # Older settings may still select the removed local backend.
+    if config.get("mode") not in {"api", "local"}:
+        config["mode"] = "api"
     return config
 
 
@@ -110,8 +111,19 @@ def executable(value):
 
 
 def check_backend(config, mode, environment=None):
+    if mode == "local":
+        if sys.platform != "darwin":
+            raise SoundNotesError("The experimental local MLX mode requires an Apple Silicon Mac.")
+        model = Path(config.get("local", {}).get("model_path", "")).expanduser()
+        if not model.is_dir() or not (model / "config.json").is_file() or not list(model.glob("*.safetensors")):
+            raise SoundNotesError("Choose a complete local Qwen3-ASR model folder in Settings.")
+        try:
+            import mlx_qwen3_asr  # noqa: F401
+        except ImportError:
+            raise SoundNotesError("Local MLX runtime is missing; install the local Mac dependency.") from None
+        return
     if mode != "api":
-        raise SoundNotesError("Only Qwen API transcription is supported.")
+        raise SoundNotesError("Choose Qwen API or local MLX transcription.")
     api = config.get("api", {})
     url = urllib.parse.urlsplit(api.get("url", ""))
     if url.scheme != "https" or not url.hostname or url.username or url.password:
@@ -285,6 +297,38 @@ def transcribe_api_chunks(chunks, text_dir, config, progress=None):
         raise failure
 
 
+def transcribe_local_chunks(chunks, text_dir, config):
+    """Load MLX once, then checkpoint each segment in source order."""
+    from mlx_qwen3_asr import Session
+
+    pending = [chunk for chunk in chunks if not (text_dir / (chunk.stem + ".txt")).is_file()]
+    print(f"Transcribed {len(chunks) - len(pending)}/{len(chunks)} (saved segments reused)", file=sys.stderr, flush=True)
+    if not pending:
+        return
+    session = Session(model=str(Path(config["local"]["model_path"]).expanduser().resolve()))
+    prompt = config.get("workflow", {}).get("asr_prompt", "")
+    for chunk in pending:
+        # Apple recommends deferring sustained work when thermal pressure is serious.
+        try:
+            from Foundation import NSProcessInfo
+            while NSProcessInfo.processInfo().thermalState() >= 2:
+                print("Mac thermal pressure is high; local transcription is cooling down.", file=sys.stderr, flush=True)
+                time.sleep(10)
+        except ImportError:
+            pass
+        try:
+            result = session.transcribe(str(chunk), language="Chinese", context=prompt)
+            recognized = result.text.strip()
+            if not recognized:
+                raise SoundNotesError(f"Local ASR returned no text for {chunk.name}; completed segments were kept.")
+            atomic_text(text_dir / (chunk.stem + ".txt"), recognized)
+            print(f"Transcribed {len(chunks) - len(pending) + pending.index(chunk) + 1}/{len(chunks)}", file=sys.stderr, flush=True)
+        except SoundNotesError:
+            raise
+        except Exception as error:
+            raise SoundNotesError(f"Local ASR could not finish {chunk.name}: {type(error).__name__}. Completed segments were kept.") from error
+
+
 def source_hash(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -294,14 +338,16 @@ def run_transcription(source, home, config, mode=None, keep_audio=False, force=F
     source = Path(source).expanduser().resolve()
     if not source.is_file() or source.stat().st_size == 0:
         raise SoundNotesError("Input must be a non-empty local video or audio file.")
-    mode = mode or "api"
-    if mode != "api":
-        raise SoundNotesError("Only Qwen API transcription is supported.")
+    mode = mode or config.get("mode", "api")
+    if mode not in {"api", "local"}:
+        raise SoundNotesError("Choose Qwen API or local MLX transcription.")
     ffmpeg = executable(config.get("ffmpeg", "ffmpeg"))
     chunk_seconds = config.get("chunk_seconds", 60)
     if isinstance(chunk_seconds, bool) or not isinstance(chunk_seconds, int) or not 10 <= chunk_seconds <= 60:
         raise SoundNotesError("chunk_seconds must be an integer between 10 and 60.")
     codec, bitrate, _ = audio_options(config)
+    if mode == "local":
+        codec = "wav"
     digest = source_hash(source)
     settings = {"mode": mode, "chunk_seconds": chunk_seconds, "backend": config.get(mode, {})}
     if codec == "opus":
@@ -384,7 +430,10 @@ def run_transcription(source, home, config, mode=None, keep_audio=False, force=F
                               f"{retry['chunk']}: {retry['reason']}\n")
                     log.flush()
 
-            transcribe_api_chunks(chunks, text_dir, config, progress=update_retry)
+            if mode == "local":
+                transcribe_local_chunks(chunks, text_dir, config)
+            else:
+                transcribe_api_chunks(chunks, text_dir, config, progress=update_retry)
         transcripts = []
         for chunk in chunks:
             target = text_dir / (chunk.stem + ".txt")

@@ -11,3 +11,7 @@ chunk_seconds = 60
 model = "qwen3-asr-flash"
 url = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
 key_env = "DASHSCOPE_API_KEY"
+
+# macOS Apple Silicon only: set mode = "local" above after installing mlx-qwen3-asr.
+[local]
+model_path = ""

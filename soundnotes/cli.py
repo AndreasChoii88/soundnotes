@@ -32,7 +32,7 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
-    parser = argparse.ArgumentParser(prog="soundnotes", description="Transcribe recordings with the Qwen API.")
+    parser = argparse.ArgumentParser(prog="soundnotes", description="Transcribe recordings with Qwen API or local MLX.")
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--home", type=Path, default=Path(os.environ.get("SOUNDNOTES_HOME", str(Path.home() / ".soundnotes"))))
     commands = parser.add_subparsers(dest="command", required=True)
@@ -40,7 +40,7 @@ def main(argv=None):
     commands.add_parser("doctor", help="Check configured paths and prerequisites without paid calls")
     transcribe = commands.add_parser("transcribe", help="Video/audio to transcript; prints paths, not the full text")
     transcribe.add_argument("source", type=Path)
-    transcribe.add_argument("--mode", choices=["api"])
+    transcribe.add_argument("--mode", choices=["api", "local"])
     transcribe.add_argument("--keep-audio", action="store_true")
     transcribe.add_argument("--force", action="store_true", help="Transcribe all chunks again; API mode may incur fresh charges")
     args = parser.parse_args(argv)
@@ -55,7 +55,7 @@ def main(argv=None):
                 check_backend(config, config["mode"])
                 result = {"ok": True, "version": __version__, "mode": config["mode"],
                           "ffmpeg": ffmpeg, "home": str(home),
-                          "note": "Path/config check only; does not make an API request."}
+                          "note": "Path/config check only; does not transcribe audio."}
             else:
                 result = run_transcription(args.source, home, config, args.mode, args.keep_audio, args.force)
         print(json.dumps(result, ensure_ascii=False))

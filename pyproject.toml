@@ -16,6 +16,7 @@ soundnotes-gui = "soundnotes.gui:main"
 
 [project.optional-dependencies]
 gui = ["pywebview>=6.2,<7"]
+local-mac = ["mlx-qwen3-asr>=0.4.3,<0.6; sys_platform == 'darwin' and platform_machine == 'arm64'"]
 
 [tool.setuptools]
 packages = ["soundnotes"]

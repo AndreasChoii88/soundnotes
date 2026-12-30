@@ -9,7 +9,7 @@ import sys
 import tempfile
 from threading import Barrier
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import urllib.error
 import wave
 
@@ -258,15 +258,10 @@ class SoundNotesTests(unittest.TestCase):
         self.assertEqual((saved / "chunk-000000.txt").read_text(), first.stem)
         self.assertEqual((saved / "chunk-000001.txt").read_text(), second.stem)
 
-    def test_local_mode_is_rejected_and_legacy_config_defaults_to_api(self):
-        with self.assertRaisesRegex(SoundNotesError, "Only Qwen API"):
-            run_transcription(self.source, self.root, self.config, mode="local")
-        self.assertFalse((self.root / "jobs").exists())
-
+    def test_unknown_mode_defaults_to_api_without_rewriting_settings(self):
         init_config(self.root)
         config_path = self.root / "config.toml"
-        original = config_path.read_text()
-        legacy = original.replace('mode = "api"', 'mode = "local"') + '\n[local]\nengine = "mlx"\n'
+        legacy = config_path.read_text().replace('mode = "api"', 'mode = "unknown"')
         config_path.write_text(legacy)
         self.assertEqual(load_config(self.root)["mode"], "api")
         self.assertEqual(load_config(self.root)["api"], self.config["api"] | {
@@ -274,6 +269,41 @@ class SoundNotesTests(unittest.TestCase):
             "key_env": "DASHSCOPE_API_KEY",
         })
         self.assertEqual(config_path.read_text(), legacy)
+
+    def test_local_mode_preserved_and_checked_before_processing(self):
+        init_config(self.root)
+        path = self.root / "config.toml"
+        path.write_text(path.read_text().replace('mode = "api"', 'mode = "local"'))
+        config = load_config(self.root)
+        config["local"] = {"model_path": str(self.root / "missing")}
+        self.assertEqual(config["mode"], "local")
+        with patch("soundnotes.core.sys.platform", "win32"):
+            with self.assertRaisesRegex(SoundNotesError, "Apple Silicon"):
+                check_backend(config, "local")
+        with patch("soundnotes.core.sys.platform", "darwin"):
+            with self.assertRaisesRegex(SoundNotesError, "model folder"):
+                check_backend(config, "local")
+        self.assertFalse((self.root / "jobs").exists())
+
+    def test_local_session_skips_saved_audio_and_waits_for_thermal_pressure(self):
+        from soundnotes.core import transcribe_local_chunks
+        mlx, foundation = Mock(), Mock()
+        mlx.Session.return_value.transcribe.return_value.text = "new text"
+        foundation.NSProcessInfo.processInfo.return_value.thermalState.side_effect = [2, 0]
+        chunks = [self.root / "first.wav", self.root / "second.wav"]
+        saved = self.root / "first.txt"
+        saved.write_text("existing text")
+        config = {"local": {"model_path": str(self.root)}, "workflow": {"asr_prompt": "context"}}
+        with patch.dict(sys.modules, {"mlx_qwen3_asr": mlx, "Foundation": foundation}), \
+                patch("soundnotes.core.time.sleep") as pause:
+            transcribe_local_chunks(chunks, self.root, config)
+            transcribe_local_chunks(chunks, self.root, config)
+        pause.assert_called_once_with(10)
+        mlx.Session.assert_called_once()
+        mlx.Session.return_value.transcribe.assert_called_once_with(
+            str(chunks[1]), language="Chinese", context="context")
+        self.assertEqual(saved.read_text(), "existing text")
+        self.assertEqual((self.root / "second.txt").read_text(), "new text")
 
     def test_cli_failure_returns_nonzero_json(self):
         output = io.StringIO()

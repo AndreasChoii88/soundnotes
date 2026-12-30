@@ -1,6 +1,7 @@
 """Native desktop window; local assets only, no web service or hosted account."""
 import argparse
 import base64
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -80,12 +81,86 @@ def _job_may_be_running(directory, lock):
         return True
 
 
+def _run_key(record):
+    # The job directory is reused when the same audio is transcribed again.
+    return [record.get("started_at"), record.get("finished_at"), record.get("pid")]
+
+
+@lru_cache(maxsize=512)
+def _same_section(parent, child, label, parent_mtime, child_mtime):
+    # Cache only the boolean, not the user's transcripts.
+    text = child.read_text(encoding="utf-8").strip()
+    return bool(text) and f"\n\n{label}\n\n{text}\n\n" in (
+        "\n\n" + parent.read_text(encoding="utf-8").strip() + "\n\n"
+    )
+
+
+def _history_children(jobs, manifests):
+    hidden = set()
+    by_source = {}
+    for key, rec in manifests.items():
+        if rec["status"] == "complete" and not rec.get("merged"):
+            by_source.setdefault(rec["source"], []).append(key)
+    for key, rec in manifests.items():
+        if not rec.get("merged") or rec["status"] != "complete":
+            continue
+        parent = jobs / key / "transcript.txt"
+        if not parent.is_file():
+            continue
+        if "child_runs" in rec:
+            children = rec["child_runs"]
+            if isinstance(children, dict):
+                for child, run in children.items():
+                    item = manifests.get(child)
+                    if (item and not item.get("merged") and item["status"] == "complete"
+                            and _run_key(item) == run):
+                        hidden.add(child)
+            continue
+        # Older versions did not record child IDs. A pre-existing cached
+        # transcript predates the merge and must keep its own history row.
+        start, end = rec.get("started_at"), rec.get("finished_at")
+        if not (type(start) is int and type(end) is int and 0 < start <= end):
+            continue
+        sources = rec.get("sources")
+        if not isinstance(sources, list):
+            continue
+        for source in sources:
+            if not isinstance(source, str):
+                continue
+            candidates = []
+            for child in by_source.get(source, ()):
+                item = manifests[child]
+                first, last, _ = _run_key(item)
+                if (item.get("mode") != rec.get("mode") or type(first) is not int
+                        or type(last) is not int or not start <= first <= last <= end):
+                    continue
+                path = jobs / child / "transcript.txt"
+                try:
+                    label = " ".join(Path(source).name.splitlines())
+                    if _same_section(parent, path, label, parent.stat().st_mtime_ns, path.stat().st_mtime_ns):
+                        candidates.append(child)
+                except (OSError, UnicodeError):
+                    continue
+            if len(candidates) == 1:
+                hidden.add(candidates[0])
+    # Explicitly importing a cached child in separate mode makes it independent.
+    for child in tuple(hidden):
+        marker = jobs / child / "standalone.json"
+        try:
+            if marker.is_file() and json.loads(marker.read_text(encoding="utf-8")) == _run_key(manifests[child]):
+                hidden.remove(child)
+        except (OSError, ValueError):
+            continue
+    return hidden
+
+
 class DesktopApi:
     def __init__(self, home):
         self._home = Path(home).resolve()
         self._window = None
         self._lock = threading.RLock()
         self._busy = False
+        self._active_merge = None
         self._agent_jobs = set()
         self._closing_requested = False
         self._batch = []
@@ -114,13 +189,17 @@ class DesktopApi:
             self.select_job(records[0]["id"])
 
     def _records(self):
-        records = []
-        for path in (self._home / "jobs").glob("*/result.json"):
-            if not JOB_ID.fullmatch(path.parent.name):
+        records, manifests = [], {}
+        jobs = self._home / "jobs"
+        for path in jobs.glob("*/result.json"):
+            if not JOB_ID.fullmatch(path.parent.name) or path.parent.is_symlink():
                 continue
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(record, dict) or not isinstance(record.get("source"), str):
+                    continue
                 status = record["status"]
+                manifests[path.parent.name] = record
                 if status in {"extracting", "transcribing"}:
                     if not _job_may_be_running(path.parent, path.with_name(".lock")):
                         status = "incomplete"
@@ -130,7 +209,9 @@ class DesktopApi:
                                 "mode": record.get("mode", "local"), "time": record.get("started_at", 0)})
             except (OSError, ValueError, KeyError):
                 continue
-        return sorted(records, key=lambda item: item["time"], reverse=True)[:100]
+        hidden = _history_children(jobs, manifests)
+        visible = (item for item in records if item["id"] not in hidden)
+        return sorted(visible, key=lambda item: item["time"], reverse=True)[:100]
 
     def _job_dir(self, job_id):
         if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
@@ -178,6 +259,7 @@ class DesktopApi:
             error = self._error
             process = self._process
             batch = [item.copy() for item in self._batch]
+            active_merge = self._active_merge
         record, text, transcript = {}, "", ""
         if job_id:
             directory = self._job_dir(job_id)
@@ -213,13 +295,14 @@ class DesktopApi:
         workflow = config["workflow"]
         agent = workflow.get("agent", "alma")
         ai_result = self._agent_result(job_id)
-        return {"agent": agent, "ai_result": ai_result,
+        return {"agent": agent, "ai_result": ai_result, "active_merge": active_merge,
                 "ai_current": ai_result.get("prompt_hash") == self._agent_signature(workflow, record),
                 "language": self._language, "history": records, "job_id": job_id, "source": str(selection) if selection else "",
                 "name": record.get("name") or (selection.name if selection else ""),
                 "preview": self._preview(selection) if selection and not record.get("merged") else {},
                 "text": text, "transcript": transcript, "record": record, "busy": busy, "error": error,
-                "mode": "api", "progress": progress, "batch": batch,
+                "mode": config["mode"], "progress": progress, "batch": batch,
+                "local_ready": self._local_ready(config),
                 "api_ready": bool(self._key_for(config)),
                 "keychain_supported": sys.platform == "darwin", "keychain_error": self._keychain_error}
 
@@ -413,6 +496,13 @@ class DesktopApi:
     def _key_for(self, config):
         return self._api_key if config.get("api", {}).get("url", "") == self._key_endpoint else ""
 
+    def _local_ready(self, config):
+        try:
+            check_backend(config, "local")
+            return True
+        except SoundNotesError:
+            return False
+
     def _worker_environment(self, config, key):
         environment = os.environ.copy()
         name = config.get("api", {}).get("key_env", "DASHSCOPE_API_KEY")
@@ -423,8 +513,8 @@ class DesktopApi:
         return environment
 
     def start(self, mode, force=False, output="separate"):
-        if mode != "api":
-            raise SoundNotesError("Only Qwen API transcription is supported.")
+        if mode not in {"api", "local"}:
+            raise SoundNotesError("Choose Qwen API or local MLX transcription.")
         if output not in ("separate", "merge"):
             raise SoundNotesError("Select separate or merged output.")
         with self._lock:
@@ -447,6 +537,9 @@ class DesktopApi:
             source = str(self._selection)
             merge = output == "merge" and bool(self._batch)
             is_batch = bool(self._batch)
+            if merge:
+                self._active_merge = {"name": self._merge_title([x["source"] for x in self._batch]),
+                                      "time": int(time.time())}
         threading.Thread(target=self._run, args=(source, mode, bool(force), environment, queued, merge, is_batch),
                          daemon=True).start()
         return {"ok": True}
@@ -489,9 +582,15 @@ class DesktopApi:
                     except (OSError, ValueError, TypeError):
                         continue
             raise
-        return Path(result["result"]).parent.name
+        return Path(result["result"]).parent.name, bool(result.get("cached"))
+
+    def _merge_title(self, sources):
+        main_name = " ".join(Path(sources[0]).stem.splitlines())
+        return (f"{main_name} 等 {len(sources)} 个文件 · 合并转写" if self._language == "zh-CN"
+                else f"{main_name} and {len(sources)-1} more · Merged transcript")
 
     def _merge_batch(self, mode, started_at):
+        child_runs = {}
         text_parts, markdown_parts = [], []
         total_chunks = 0
         sources = []
@@ -505,10 +604,10 @@ class DesktopApi:
             markdown_parts.append(f"## {markdown_name}\n\n{transcript}")
             sources.append(item["source"])
             total_chunks += source_record.get("chunk_count", 0)
+            if item.get("merge_run") == _run_key(source_record):
+                child_runs[item["job_id"]] = item["merge_run"]
 
-        main_name = " ".join(Path(sources[0]).stem.splitlines())
-        title = (f"{main_name} 等 {len(sources)} 个文件 · 合并转写" if self._language == "zh-CN"
-                 else f"{main_name} and {len(sources)-1} more · Merged transcript")
+        title = self._merge_title(sources)
         merged_id = f"{token_hex(12)}-{token_hex(6)}"
         destination = self._job_dir(merged_id)
         destination.mkdir()
@@ -516,6 +615,7 @@ class DesktopApi:
         atomic_text(text_path, "\n\n".join(text_parts) + "\n")
         atomic_text(markdown_path, "# " + title + "\n\n" + "\n\n".join(markdown_parts) + "\n")
         save_json(destination / "result.json", {
+            "child_runs": child_runs,
             "name": title, "source": sources[0], "sources": sources, "merged": True, "status": "complete",
             "mode": mode, "chunk_count": total_chunks, "started_at": started_at, "finished_at": int(time.time()),
             "text": str(text_path), "transcript": str(markdown_path),
@@ -523,7 +623,7 @@ class DesktopApi:
         return merged_id
 
     def _run(self, source, mode, force, environment, queued, merge, is_batch):
-        started_at = int(time.time())
+        started_at = self._active_merge["time"] if self._active_merge else int(time.time())
         try:
             for item in queued if is_batch else [None]:
                 with self._lock:
@@ -535,12 +635,25 @@ class DesktopApi:
                         item.update(status="running", error="")
                     self._error = ""
                 try:
-                    job_id = self._transcribe(source, mode, force and item is None, environment)
+                    result = self._transcribe(source, mode, force and item is None, environment)
+                    if result is None:
+                        break
+                    job_id, cached = result
+                    # An older cached input is not a new run owned by this batch.
+                    merge_run = None
+                    if (merge and not cached) or (not merge and cached):
+                        directory = self._job_dir(job_id)
+                        run = _run_key(json.loads((directory / "result.json").read_text(encoding="utf-8")))
+                        if merge:
+                            merge_run = run
+                        else:
+                            save_json(directory / "standalone.json", run)
                     with self._lock:
-                        if job_id is not None:
-                            self._job = job_id
-                            if item is not None:
-                                item.update(status="complete", job_id=job_id)
+                        self._job = job_id
+                        if item is not None:
+                            item.update(status="complete", job_id=job_id)
+                            if merge_run is not None:
+                                item["merge_run"] = merge_run
                 except Exception as error:
                     with self._lock:
                         self._error = str(error)
@@ -560,6 +673,7 @@ class DesktopApi:
         finally:
             with self._lock:
                 self._busy = False
+                self._active_merge = None
 
     def get_settings(self):
         config = load_config(self._home)
@@ -575,6 +689,7 @@ class DesktopApi:
                 "grok_webhook_url": workflow.get("grok_webhook_url", ""),
                 "grok_webhook_configured": webhook_configured,
                 "mode": config["mode"], "ffmpeg": config.get("ffmpeg", "ffmpeg"),
+                "local_model": config.get("local", {}).get("model_path", ""),
                 "url": config.get("api", {}).get("url", ""),
                 "api_ready": bool(self._key_for(config)),
                 "keychain_supported": sys.platform == "darwin", "keychain_error": self._keychain_error}
@@ -610,10 +725,14 @@ class DesktopApi:
             old = load_config(self._home)
             old_api = old.get("api", {})
             key_env = old_api.get("key_env", "DASHSCOPE_API_KEY")
-            config = {"mode": "api", "ffmpeg": str(values.get("ffmpeg", "")), "chunk_seconds": old.get("chunk_seconds", 60),
+            mode = str(values.get("mode", old.get("mode", "api")))
+            if mode not in {"api", "local"}:
+                raise SoundNotesError("Choose Qwen API or local MLX transcription.")
+            config = {"mode": mode, "ffmpeg": str(values.get("ffmpeg", "")), "chunk_seconds": old.get("chunk_seconds", 60),
                       "audio_codec": old.get("audio_codec", "wav"),
                       "opus_bitrate": old.get("opus_bitrate", 32),
                       "api_workers": old.get("api_workers", 3),
+                      "local": {"model_path": str(values.get("local_model", old.get("local", {}).get("model_path", ""))).strip()},
                       "api": {"model": old_api.get("model", "qwen3-asr-flash"),
                               "url": str(values.get("url", "")), "key_env": key_env}}
             previous_workflow = old["workflow"]
@@ -633,15 +752,19 @@ class DesktopApi:
             if not active_key and endpoint != self._key_endpoint:
                 active_key = _read_keychain(self._home, endpoint)
             environment = self._worker_environment(config, active_key)
+            if mode == "local":
+                check_backend(config, "local", environment)
             if active_key or endpoint != old_api.get("url"):
                 check_backend(config, "api", environment)
             quote = lambda value: json.dumps(value, ensure_ascii=False)
-            lines = ['mode = "api"', f'ffmpeg = {quote(config["ffmpeg"])}',
+            lines = [f'mode = {quote(mode)}', f'ffmpeg = {quote(config["ffmpeg"])}',
                      f'chunk_seconds = {config["chunk_seconds"]}',
                      f'audio_codec = {quote(config["audio_codec"])}',
                      f'opus_bitrate = {config["opus_bitrate"]}',
                      f'api_workers = {config["api_workers"]}', "", "[api]"]
             lines.extend(f"{name} = {quote(value)}" for name, value in config["api"].items())
+            lines.extend(["", "[local]"])
+            lines.extend(f"{name} = {quote(value)}" for name, value in config["local"].items())
             lines.extend(["", "[workflow]"])
             lines.extend(f"{name} = {quote(value)}" for name, value in workflow.items())
             lines.append("")

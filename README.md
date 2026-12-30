@@ -1,62 +1,60 @@
 <div align="center">
 
-<img src="soundnotes/ui/logo.png" alt="SoundNotes logo" width="96">
+<img src="soundnotes/ui/logo.png" alt="SoundNotes logo" width="88">
 
 # SoundNotes
 
-**Turn lectures and videos into searchable transcripts, then make notes from the passages you need.**
+**Turn audio and video into searchable text. Find the words you want to remember.**
 
-![Desktop macOS + Windows](https://img.shields.io/badge/Desktop-macOS%20%2B%20Windows-275DB4)
-![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3977AC)
-![Audio FFmpeg](https://img.shields.io/badge/Audio-FFmpeg-16744A)
-![ASR Qwen](https://img.shields.io/badge/ASR-Qwen-6247BB)
-![License MIT](https://img.shields.io/badge/License-MIT-21834D)
+![Desktop macOS and Windows](https://img.shields.io/badge/Desktop-macOS%20%2B%20Windows-275DB4)
+![Python 3.11 or later](https://img.shields.io/badge/Python-3.11%2B-3977AC)
+![Qwen API and local MLX](https://img.shields.io/badge/Qwen-API%20%2F%20MLX-6247BB)
+![MIT license](https://img.shields.io/badge/License-MIT-21834D)
 
-**[Transcribe a recording](#start)** · [Download source ZIP](https://github.com/AndreasChoii88/soundnotes/archive/refs/heads/main.zip) · [Resume a job](docs/ASR-RECOVERY.md)
+**[Get started](#start)** · [Download source ZIP](https://github.com/AndreasChoii88/soundnotes/archive/refs/heads/main.zip) · [Watch the demo](#demo) · [Resume a job](docs/ASR-RECOVERY.md)
 
 </div>
 
----
+![The SoundNotes home screen in Simplified Chinese, with a drop zone for audio and video and a single recent entry for a two-part interview](docs/media/home.png)
 
-If a lecture spans two recordings, merge them in order and search the whole class at once. If you're working with separate interviews, keep one transcript per file. Open a transcript from the library to find a quote, copy a passage, or export the full text as TXT or Markdown.
+An interview ran long and your recorder split it into two files. Drop both into SoundNotes, choose **Merge**, and search the entire conversation in one place. Each section keeps its filename so you can trace a quote back to the recording. For unrelated recordings, choose **Separate** to keep a transcript for each file.
 
-> **Before you start** — You'll need Python 3.11+, FFmpeg, and a Qwen API key from Alibaba Cloud Model Studio (DashScope). SoundNotes extracts audio locally and **sends audio segments to the paid Qwen API**. You can use the interface in English or Simplified Chinese. Speech recognition is currently configured for **Chinese audio**.
+SoundNotes currently recognizes **Chinese speech**. The desktop interface is available in English and Simplified Chinese.
 
-## 🎬 Demo
+<a id="demo"></a>
 
-![SoundNotes opens a photography lecture from the library, highlights a search term, and displays the export options](docs/media/demo.gif)
+## Find a quote across two recordings
 
-This walkthrough uses a fictional photography class in the Chinese interface. First, find the recording by filename. Then open the transcript and search for the word “light.” The transcript and timing are sample data.
+In this example, a guest describes the first ferry of the morning. A search for “汽笛” (ship’s whistle) finds two mentions, one in each half of the interview. Open **Export** to save the full conversation as Markdown or plain text.
 
-## 🧭 How it works
+![SoundNotes opens a merged interview from the library, finds two mentions of a ship’s whistle, and shows the export menu](docs/media/demo.gif)
 
-```mermaid
-flowchart LR
-    A["Audio or video"] --> B["Local clips"]
-    B --> C["Qwen API"]
-    C --> D["Local transcript"]
-    D --> E["Search or export"]
-    D -->|Optional| F["AI notes or Feishu"]
-```
+*The recording names, transcript, and times are fictional. The walkthrough shows the reader and library, not transcription speed.*
 
-## ✨ Features
-
-| Task | What you can do |
+| What you want to do | How it works |
 | --- | --- |
-| Transcribe a batch | Drop in or select MP3, WAV, M4A, FLAC, MP4, MOV, MKV, or WebM files. **Merge** combines the transcripts in queue order after all files finish. |
-| Resume a long recording | SoundNotes saves each completed segment, retries unfinished segments after temporary failures, and reduces concurrency when the API limits requests. |
-| Find a quote | Filter the library by filename or status. Open a transcript to search its contents, copy text, or export it. |
-| Compare notes with the source | Keep the original transcript and AI notes as separate files. Optionally publish the notes to Feishu. |
+| Import audio or video | Drag files onto the home screen or use the file picker. Supported formats include M4A, MP3, WAV, FLAC, MP4, MOV, MKV, and WebM. |
+| Keep a batch together | **Merge** follows queue order. A completed batch gets one library entry. SoundNotes keeps the underlying transcripts on disk and preserves earlier independent entries. |
+| Revisit a recording | **Recent** and **Library** show the local start date and time. Filter the library by name or status, then open a transcript to search the text. |
+| Recover interrupted work | Completed segments are saved as they finish. Resume with the same file and recognition settings to reuse them. |
+| Make notes | Copy or export the transcript, or send it to a configured assistant. The original transcript stays available. |
 
-<a name="start"></a>
+<a id="start"></a>
 
-## 🚀 Install and transcribe your first recording
+## Transcribe your first recording
 
-[Download the source ZIP](https://github.com/AndreasChoii88/soundnotes/archive/refs/heads/main.zip), extract it, and open a terminal in the folder containing `pyproject.toml`. Check that `ffmpeg -version` works, or select the FFmpeg executable in **Settings** after launch.
+[Download the source ZIP](https://github.com/AndreasChoii88/soundnotes/archive/refs/heads/main.zip), extract it, and open a terminal in the folder containing `pyproject.toml`. Install **Python 3.11 or later** and **FFmpeg**. Run `ffmpeg -version` to check your installation, or select the executable in **Settings**.
 
-### macOS
+### 1. Choose a transcription engine
 
-The desktop window uses the system WebKit framework. Create a virtual environment with Python 3.11 or later.
+| Engine | Available on | What you need |
+| --- | --- | --- |
+| **Qwen API** · default | macOS and Windows | An Alibaba Cloud Model Studio (DashScope) API key. Audio segments and the transcription prompt go to the configured endpoint. Usage charges may apply. |
+| **Local MLX** · experimental | Apple Silicon Macs | The optional MLX dependencies and a compatible Qwen3-ASR model folder. Recognition runs on the Mac without a Qwen API key. Model weights are not bundled. |
+
+### 2. Install and open the desktop app
+
+**macOS** uses the system WebKit framework. For local recognition, replace `".[gui]"` with `".[gui,local-mac]"` in the second command.
 
 ```sh
 python3 -m venv .venv
@@ -64,9 +62,7 @@ python3 -m venv .venv
 .venv/bin/python -m soundnotes.gui
 ```
 
-### Windows · PowerShell
-
-Install the Microsoft Edge WebView2 Runtime if needed. These commands use the virtual environment's interpreter directly.
+**Windows** uses the Microsoft Edge WebView2 Runtime. Install it if needed, then run these commands in PowerShell.
 
 ```powershell
 py -3 -m venv .venv
@@ -74,47 +70,52 @@ py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m soundnotes.gui
 ```
 
-On either platform, run just the last command to reopen the app.
+To open SoundNotes again, run just the last command from the same folder.
 
-### Try a short Chinese recording
+### 3. Configure the engine and try a short clip
 
-1. Open **Settings**, check the Qwen API endpoint, and enter your key. The default model is `qwen3-asr-flash`. See [config.example.toml](config.example.toml) for the defaults.
-2. Drag in a short recording and click **Start transcription**. For multiple files, check their order and choose **Separate** or **Merge** before starting.
-3. Open the transcript and search for a phrase you heard. Check names and technical terms, then choose **Export** to save TXT or Markdown.
+1. Open **Settings**. For **Qwen API**, check the endpoint and enter your key. The default model is `qwen3-asr-flash`. For **Local MLX**, select the engine and enter the path to the model folder containing `config.json` and the `.safetensors` weights. Save your changes.
+2. Drop in two short Chinese recordings. Check their order, choose **Merge**, and start the batch. FFmpeg extracts the audio locally before recognition begins.
+3. Open **Library**. Look for one completed entry with the batch start time. Open it, search for a word you remember, and choose **Export** → **Markdown**. The file should contain both filenames and their text in queue order.
 
-> **If a job stops**, keep the original file and job folder. Use **Resume transcription** with the same recognition settings. Forcing a full rerun resubmits every segment and may incur additional charges. See [how recovery works](docs/ASR-RECOVERY.md).
+> **If a job stops**, keep the source file and job folder. Choose **Resume transcription** with the same settings. A forced rerun submits every segment again. In API mode, retries after a timeout can also incur charges. See [recovery behavior](docs/ASR-RECOVERY.md).
 
-## 📝 Turn a transcript into notes
+## Control processing and sharing
 
-You can export a transcript without using an assistant. To create notes, select an assistant in **Settings**, review the **AI prompt**, and use **Send to** on the transcript page.
+**On your computer.** Original media stays in place. Settings, job records, and transcripts live in `~/.soundnotes` by default. Set `SOUNDNOTES_HOME` to change the location. The trash button permanently deletes the selected job folder, including any notes saved there. Export anything you want to keep first.
 
-**The default prompt requests publication to Feishu.** To save a Markdown file without publishing it, replace the prompt with something like this.
+**Recognition.** The Mac app can store API credentials in Keychain. A key entered in the Windows app lasts for the session. Local MLX processes segments in order and can pause between segments when macOS reports serious thermal pressure. Speed and accuracy depend on the model and hardware.
 
-> Organize the lecture into Markdown notes by topic. Include one example from the transcript for each topic. List the assigned exercises at the end. Mark unclear passages as “Needs review.” Return Markdown only.
+**Optional AI notes.** The transcription prompt guides speech recognition. The separate **AI prompt** goes to the assistant when you choose **Send to** on a completed transcript. An assistant can use cloud services even when you transcribed locally.
 
-| Option | Requirements and result |
+> **The default AI prompt requests publication to Feishu.** For a Markdown-only interview note, replace it before sending. For example, “Group the interview by topic. Include one direct quote per topic and flag uncertain names for review. Return Markdown only.”
+
+| Destination | What happens |
 | --- | --- |
-| Alma, Codex, or DeepSeek Harness | Install and configure the matching command-line tool locally. It receives the transcript and prompt. SoundNotes saves the returned notes as `ai-notes.md`. |
-| Feishu document | Install and authorize `lark-cli`. SoundNotes creates a document when the prompt requests publication and the assistant returns a publish instruction. |
-| Grok Bot | Configure your routine's webhook URL and key in **Settings**. SoundNotes shows submission status. Check Grok Bot for progress and results. |
+| Alma, Codex, or DeepSeek Harness | Configure the corresponding command-line tool. It receives the transcript and prompt. SoundNotes saves the returned notes as `ai-notes.md`. |
+| Feishu | Authorize `lark-cli`. SoundNotes creates a document when the prompt requests publication and the assistant returns a publish instruction. |
+| Grok Bot | Configure a routine webhook and key. The webhook receives the transcript and prompt. SoundNotes shows submission status. Check Grok Bot for results. |
 
-## ⌨️ Command line and configuration
+<details>
+<summary>Command line and long-recording settings</summary>
 
-In an activated Python virtual environment, set `DASHSCOPE_API_KEY` to your Qwen key. Run the commands from the repository root. Skip the first line if the desktop package is installed and the second if you already have `config.toml`. Replace the example filename with your own path. **The last command calls the paid API.**
+In an activated virtual environment, install the package if needed. Skip `soundnotes init` if the desktop app has already created your configuration. For API mode, set `DASHSCOPE_API_KEY` in your environment before running the checks.
 
 ```sh
 python -m pip install .
 soundnotes init
 soundnotes doctor
-soundnotes transcribe "recording.mp4"
 ```
 
-`doctor` checks FFmpeg and the configuration locally. It cannot verify the key's validity or remaining balance. On success, `transcribe` returns paths to `transcript.txt` and `transcript.md`.
+`doctor` checks paths and prerequisites locally. It cannot confirm API credit or key validity. The next command uses the configured engine and may incur API charges. Replace the filename with your own.
 
-<details>
-<summary>Adjust upload size and concurrency for long recordings</summary>
+```sh
+soundnotes transcribe "interview-01.m4a"
+```
 
-The defaults are 60-second WAV segments and three concurrent requests. If upload speed is a bottleneck, try the settings below. Put them before the first section header such as `[api]` in `config.toml`. Edit existing keys in place.
+On success the CLI returns paths to `transcript.txt` and `transcript.md`. Use `--mode local` with the MLX runtime and model path configured on Apple Silicon.
+
+API mode defaults to 60-second WAV segments and three concurrent requests. To reduce upload size, try the following top-level settings before the first section in `config.toml`. Edit existing keys in place.
 
 ```toml
 chunk_seconds = 60
@@ -123,30 +124,21 @@ opus_bitrate = 32
 api_workers = 6
 ```
 
-Opus requires FFmpeg with `libopus` support. Segment lengths range from 10 to 60 seconds and concurrency from 1 to 12 requests. Compare speed and accuracy on a short recording first. Changing the codec or segment length may create a new job.
+Opus needs FFmpeg with `libopus`. Segment length ranges from 10 to 60 seconds and concurrency from 1 to 12. SoundNotes lowers concurrency on rate limits. Try a short sample before changing settings for a long job. Changing the codec, segment length, or prompt can start a new job.
 
 </details>
 
-## 🔒 Data and privacy
-
-- **On your device** — Original files stay where they are. SoundNotes stores settings, job records, and transcripts in `.soundnotes/` under your home directory. Set `SOUNDNOTES_HOME` to use a different location.
-- **Speech recognition** — FFmpeg extracts the audio from videos locally. Qwen receives the audio segments. The Mac app can store the key in Keychain. A key entered in the Windows app lasts for the current session.
-- **Optional services** — An assistant or webhook receives the transcript and prompt. Publishing to Feishu writes notes to the cloud. Before processing a class, meeting, or interview, check that you can share the content with each selected service.
-
-## 🧱 Development
+## Development
 
 | Path | Responsibility |
 | --- | --- |
-| [soundnotes/core.py](soundnotes/core.py) | Python and FFmpeg processing, Qwen requests, segment caching, and recovery |
-| [soundnotes/gui.py](soundnotes/gui.py) · [ui/](soundnotes/ui/) | pywebview desktop app, batch queue, library, and transcript reader |
-| [soundnotes/cli.py](soundnotes/cli.py) | Command-line entry point and local environment checks |
+| [core.py](soundnotes/core.py) | FFmpeg, Qwen API, local MLX, segment caching, and recovery |
+| [gui.py](soundnotes/gui.py) · [ui/](soundnotes/ui/) | Desktop window, batch queue, history, and transcript reader |
+| [cli.py](soundnotes/cli.py) | Command-line entry point and environment checks |
 | [agents.py](soundnotes/agents.py) · [grok_bridge.py](soundnotes/grok_bridge.py) | Assistant, Feishu, and webhook integrations |
-| [tests/](tests/) | Recovery, desktop, installation, and integration tests |
 
-With the desktop dependencies installed, run `python -m unittest discover -s tests` from the repository root. On macOS, desktop tests use the Keychain module installed with the GUI dependencies.
+With the desktop dependencies installed, run `python -m unittest discover -s tests` from the repository root. The [tests](tests/) use fixtures and mocks for recognition. To check the UI manually, repeat the two-file example with **Separate** and confirm that both files have individual entries.
 
-## 📚 Documentation and licensing
+[Assistant integration](CODEX_WORKFLOW.md) · [Recovery guide](docs/ASR-RECOVERY.md) · [Example configuration](config.example.toml) · [MIT License](LICENSE)
 
-[Assistant integration](CODEX_WORKFLOW.md) · [Recovery and regression cases](docs/ASR-RECOVERY.md) · [Example configuration](config.example.toml)
-
-The code is available under the [MIT License](LICENSE). The logo, third-party models, FFmpeg, and inference runtimes retain their respective rights and licenses.
+The MIT license covers the project code. The logo, models, FFmpeg, and inference runtimes retain their respective rights and licenses.

@@ -182,7 +182,7 @@ class DesktopTests(unittest.TestCase):
             patch.object(DesktopApi, "_preview", return_value={}),
             patch("soundnotes.gui.check_backend"),
             patch("soundnotes.gui.threading.Thread") as worker,
-            patch.object(self.api, "_transcribe", side_effect=[SoundNotesError("failed"), self.job.name, self.job.name]) as transcribe,
+            patch.object(self.api, "_transcribe", side_effect=[SoundNotesError("failed"), (self.job.name, False), (self.job.name, True)]) as transcribe,
         ):
             state = self.api.choose_file()
             self.assertTrue(self.api._window.create_file_dialog.call_args.kwargs["allow_multiple"])
@@ -347,7 +347,7 @@ class DesktopTests(unittest.TestCase):
             patch.object(DesktopApi, "_preview", return_value={}),
             patch("soundnotes.gui.check_backend"),
             patch("soundnotes.gui.threading.Thread") as worker,
-            patch.object(self.api, "_transcribe", side_effect=[self.job.name, second.name]) as process,
+            patch.object(self.api, "_transcribe", side_effect=[(self.job.name, False), (second.name, False)]) as process,
         ):
             self.api.select_files([str(self.video), str(audio)])
             self.api.start("api", output="merge")
@@ -355,6 +355,9 @@ class DesktopTests(unittest.TestCase):
             task["target"](*task["args"])
             state = self.api.get_state()
             self.assertTrue(state["record"]["merged"])
+            self.assertEqual([row["id"] for row in state["history"]], [state["job_id"]])
+            self.assertEqual(set(state["record"]["child_runs"]), {self.job.name, second.name})
+            self.assertTrue((self.job / "transcript.txt").is_file())
             self.assertEqual(state["record"]["sources"], [str(self.video), str(audio)])
             self.assertEqual(state["record"]["chunk_count"], 3)
             self.assertEqual(process.call_count, 2)
@@ -363,6 +366,76 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(self.api.select_job(state["job_id"])["text"], state["text"])
             with self.assertRaises(SoundNotesError):
                 self.api.start("api", force=True)
+
+    def test_old_merge_matches_exact_record_only_and_preserves_source_files(self):
+        folder = self.home / "jobs" / ("e" * 24 + "-" + "f" * 12)
+        folder.mkdir()
+        record = {"source": str(self.video), "sources": [str(self.video), "second.m4a"],
+                  "status": "complete", "mode": "local", "merged": True,
+                  "name": "merged", "started_at": 100, "finished_at": 120}
+        save_json(folder / "result.json", record)
+        body = (self.job / "transcript.txt").read_text()
+        combined = folder / "transcript.txt"
+        combined.write_text(self.video.name + "\n\n" + body + "\n\nsecond.m4a\n\nend\n")
+        self.assertEqual([r["name"] for r in self.api._records()], ["merged"])
+        self.assertEqual((self.job / "transcript.txt").read_text(), body)
+        for change in ({"started_at": 101}, {"finished_at": 109}, {"mode": "api"},
+                       {"status": "incomplete"}, {"child_runs": {}},
+                       {"sources": ["/other/" + self.video.name]}):
+            save_json(folder / "result.json", record | change)
+            self.assertEqual(len(self.api._records()), 2, change)
+        save_json(folder / "result.json", record)
+        combined.write_text(self.video.name + "\n\ndifferent transcript\n")
+        self.assertEqual(len(self.api._records()), 2)
+
+    def test_cached_separate_file_stays_visible_and_cached_child_can_be_reopened_separately(self):
+        audio = self.home / "second.m4a"
+        audio.write_bytes(b"audio")
+        second = self.home / "jobs" / ("c" * 24 + "-" + "d" * 12)
+        second.mkdir()
+        save_json(second / "result.json", {"source": str(audio), "status": "complete",
+                  "started_at": 112, "finished_at": 115, "pid": 5})
+        (second / "transcript.txt").write_text("second")
+        with (patch.object(DesktopApi, "_preview", return_value={}),
+              patch("soundnotes.gui.check_backend"), patch("soundnotes.gui.threading.Thread") as worker,
+              patch.object(self.api, "_transcribe", side_effect=[(self.job.name, True),
+                           (second.name, False), (second.name, True)])):
+            self.api.select_files([str(self.video), str(audio)])
+            self.api.start("local", output="merge")
+            self.assertTrue(self.api.get_state()["active_merge"]["time"])
+            args = worker.call_args.kwargs
+            args["target"](*args["args"])
+            state = self.api.get_state()
+            self.assertIsNone(state["active_merge"])
+            self.assertEqual({r["id"] for r in state["history"]}, {state["job_id"], self.job.name})
+            self.api.select_file(str(audio))
+            self.api.start("local")
+            args = worker.call_args.kwargs
+            args["target"](*args["args"])
+            self.assertEqual(len(self.api._records()), 3)
+            self.assertEqual(len(DesktopApi(self.home)._records()), 3)
+
+    def test_merge_retry_hides_only_its_completed_runs(self):
+        audio = self.home / "second.m4a"
+        audio.write_bytes(b"audio")
+        second = self.home / "jobs" / ("c" * 24 + "-" + "d" * 12)
+        second.mkdir()
+        record = {"source": str(audio), "status": "complete", "started_at": 130,
+                  "finished_at": 140, "pid": 6, "mode": "local"}
+        save_json(second / "result.json", record)
+        (second / "transcript.txt").write_text("second")
+        with (patch.object(DesktopApi, "_preview", return_value={}),
+              patch("soundnotes.gui.check_backend"), patch("soundnotes.gui.threading.Thread") as worker,
+              patch.object(self.api, "_transcribe", side_effect=[(self.job.name, False),
+                           SoundNotesError("failed"), (second.name, False)])):
+            self.api.select_files([str(self.video), str(audio)])
+            for count in (2, 1):
+                self.api.start("local", output="merge")
+                args = worker.call_args.kwargs
+                args["target"](*args["args"])
+                self.assertEqual(len(self.api._records()), count)
+            save_json(second / "result.json", record | {"started_at": 200, "finished_at": 210})
+            self.assertEqual(len(self.api._records()), 2)
 
     def test_keychain_restores_key_without_saving_plaintext_and_binds_it_to_endpoint(self):
         values = {"ffmpeg": "ffmpeg", "url": "https://example.com/chat/completions", "key": "test-session-only-secret"}
